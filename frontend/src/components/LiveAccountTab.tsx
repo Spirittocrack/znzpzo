@@ -1,0 +1,1603 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  fmtBps,
+  fmtGrouped,
+  fmtInt,
+  fx,
+  fmtPct,
+  fmtPx,
+  fmtSignedUsd,
+  fmtUsd,
+  signCls,
+} from "../helpers";
+import { apiErrorMessage, apiFetch, ensureOk } from "../apiClient";
+import { useLang } from "../i18n";
+import { startVisiblePolling } from "../visibilityPolling";
+import type {
+  LiveAccountPayload,
+  LiveArbSpreadRow,
+  LiveArbSpreadsPayload,
+} from "../types";
+import { useWalletSession } from "../walletSession";
+import { LiveArbSpreadModal } from "./LiveArbSpreadModal";
+
+export type LiveViewMode = "full" | "wallet" | "spreads";
+type WalletSubTab = "positions" | "orders" | "balances" | "fills";
+
+function shortAddr(addr: string | null | undefined): string {
+  if (!addr) return "—";
+  const s = addr.trim();
+  return s.length >= 12 ? `${s.slice(0, 6)}...${s.slice(-4)}` : s;
+}
+
+function liqBufferPct(markPx: number | null, liqPx: number | null): number | null {
+  if (!markPx || !liqPx || markPx <= 0 || liqPx <= 0) return null;
+  return (Math.abs(markPx - liqPx) / markPx) * 100;
+}
+
+type ArbSortField =
+  | "default"
+  | "spread_apr_pct"
+  | "effective_breakeven_hours"
+  | "favorable_basis_bps"
+  | "hl_vol_m"
+  | "hl_oi_m"
+  | "quality_score";
+
+function fmtCountdown(targetMs: number | null | undefined, t: (en: string, ru: string) => string): string {
+  if (typeof targetMs !== "number" || !Number.isFinite(targetMs) || targetMs <= 0) return "";
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) return t("<1m", "<1м");
+  const totalMin = Math.floor(diffMs / 60_000);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0) return `${h}${t("h", "ч")} ${m}${t("m", "м")}`;
+  return `${Math.max(1, m)}${t("m", "м")}`;
+}
+
+function gradeBadgeClass(grade: string | undefined): string {
+  switch (grade?.toUpperCase()) {
+    case "A":
+      return "badge-grade-a";
+    case "B":
+      return "badge-grade-b";
+    case "C":
+      return "badge-grade-c";
+    case "D":
+      return "badge-grade-d";
+    default:
+      return "";
+  }
+}
+
+function getSortValue(row: LiveArbSpreadRow, field: ArbSortField): number | null {
+  switch (field) {
+    case "spread_apr_pct":
+      return Number.isFinite(row.spread_apr_pct) ? row.spread_apr_pct : null;
+    case "effective_breakeven_hours": {
+      const val = row.effective_breakeven_hours ?? row.breakeven_hours;
+      return typeof val === "number" && Number.isFinite(val) ? val : null;
+    }
+    case "favorable_basis_bps":
+      return Number.isFinite(row.favorable_basis_bps) ? row.favorable_basis_bps : null;
+    case "hl_vol_m":
+      return Number.isFinite(row.hl_vol_m) ? row.hl_vol_m : null;
+    case "hl_oi_m":
+      return Number.isFinite(row.hl_oi_m) ? row.hl_oi_m : null;
+    case "quality_score":
+      return typeof row.quality_score === "number" && Number.isFinite(row.quality_score) ? row.quality_score : null;
+    default:
+      return null;
+  }
+}
+
+export function LiveAccountTab({
+  viewMode = "full",
+  proMode = true,
+}: {
+  viewMode?: LiveViewMode;
+  proMode?: boolean;
+} = {}) {
+  const { t } = useLang();
+  const showWallet = viewMode === "full" || viewMode === "wallet";
+  const simpleMarket = viewMode === "spreads" && !proMode;
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const showSpreads = viewMode === "full" || viewMode === "spreads";
+
+  const {
+    session,
+    loading: sessionLoading,
+    busy: authBusy,
+    refresh: refreshSession,
+    signIn,
+    logout,
+    expire: expireSession,
+  } = useWalletSession();
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [walletChangedAddr, setWalletChangedAddr] = useState<string | null>(null);
+
+  const [network, setNetwork] = useState<"mainnet" | "testnet">("mainnet");
+  const [selectedAddress, setSelectedAddress] = useState<string>("");
+  const [pollSec, setPollSec] = useState<number>(4);
+  const [walletSubTab, setWalletSubTab] = useState<WalletSubTab>("positions");
+
+  const [account, setAccount] = useState<LiveAccountPayload | null>(null);
+  const [accountLoading, setAccountLoading] = useState<boolean>(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
+
+  const [spreads, setSpreads] = useState<LiveArbSpreadsPayload | null>(null);
+  const [spreadsLoading, setSpreadsLoading] = useState<boolean>(showSpreads);
+  const [spreadsError, setSpreadsError] = useState<string | null>(null);
+
+  const [venueTypeFilter, setVenueTypeFilter] = useState<"ALL" | "CEX" | "DEX">("ALL");
+  const [venueFilter, setVenueFilter] = useState<string>("ALL");
+  const [coinFilter, setCoinFilter] = useState<string>("");
+  const [minSpreadApr, setMinSpreadApr] = useState<number>(10);
+  const [minVolUsd, setMinVolUsd] = useState<number>(0);
+  const [hideTraps, setHideTraps] = useState<boolean>(false);
+  const [bestPerCoin, setBestPerCoin] = useState<boolean>(false);
+  const [pairScope, setPairScope] = useState<"hl" | "all">("hl");
+  const [sortField, setSortField] = useState<ArbSortField>("default");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+
+  const [selectedRow, setSelectedRow] = useState<LiveArbSpreadRow | null>(null);
+
+  const mountedRef = useRef<boolean>(true);
+  const accountReqSeqRef = useRef<number>(0);
+  const accountAbortRef = useRef<AbortController | null>(null);
+  const spreadsReqSeqRef = useRef<number>(0);
+  const spreadsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      accountAbortRef.current?.abort();
+      spreadsAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Re-check the shared session whenever the wallet view opens (the cookie may have expired meanwhile).
+  const loadSession = useCallback(async () => {
+    if (!showWallet) return;
+    await refreshSession();
+  }, [showWallet, refreshSession]);
+
+  const sessionAddress = session?.authenticated ? session.address : null;
+  useEffect(() => {
+    if (sessionAddress) setSelectedAddress((prev) => prev || sessionAddress);
+  }, [sessionAddress]);
+
+  const loadAccount = useCallback(
+    async (opts?: { force?: boolean; addrOverride?: string; netOverride?: "mainnet" | "testnet" }) => {
+      if (!showWallet || !session?.authenticated) return;
+      const addr = (opts?.addrOverride ?? selectedAddress) || session.address || "";
+      const net = opts?.netOverride ?? network;
+      if (!addr) return;
+
+      accountAbortRef.current?.abort();
+      const controller = new AbortController();
+      accountAbortRef.current = controller;
+      const seq = ++accountReqSeqRef.current;
+      setAccountLoading(true);
+
+      try {
+        const qs = new URLSearchParams({
+          network: net,
+          address: addr,
+        });
+        if (opts?.force) qs.set("force", "true");
+        const url = `/api/v1/live/account?${qs.toString()}`;
+        const res = await apiFetch(url, { signal: controller.signal });
+        if (!mountedRef.current || controller.signal.aborted || seq !== accountReqSeqRef.current) {
+          return;
+        }
+        if (res.status === 401) {
+          expireSession();
+          setAccount(null);
+          return;
+        }
+        await ensureOk(res, url);
+        const body = (await res.json()) as LiveAccountPayload;
+        if (!mountedRef.current || controller.signal.aborted || seq !== accountReqSeqRef.current) {
+          return;
+        }
+        setAccount(body);
+        setAccountError(null);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          seq !== accountReqSeqRef.current
+        ) {
+          return;
+        }
+        setAccountError(apiErrorMessage(err));
+      } finally {
+        if (mountedRef.current && !controller.signal.aborted && seq === accountReqSeqRef.current) {
+          setAccountLoading(false);
+        }
+      }
+    },
+    [showWallet, session?.authenticated, session?.address, selectedAddress, network, expireSession],
+  );
+
+  const loadSpreads = useCallback(
+    async (force = false) => {
+      if (!showSpreads) return;
+      spreadsAbortRef.current?.abort();
+      const controller = new AbortController();
+      spreadsAbortRef.current = controller;
+      const seq = ++spreadsReqSeqRef.current;
+      setSpreadsLoading(true);
+      try {
+        const params = new URLSearchParams({ limit: "500" });
+        if (proMode && pairScope === "all") params.set("include_cross_venue", "true");
+        if (force) params.set("force", "true");
+        const url = `/api/v1/live/arb-spreads?${params.toString()}`;
+        const res = await apiFetch(url, { signal: controller.signal });
+        if (!mountedRef.current || controller.signal.aborted || seq !== spreadsReqSeqRef.current) {
+          return;
+        }
+        await ensureOk(res, url);
+        const body = (await res.json()) as LiveArbSpreadsPayload;
+        if (!mountedRef.current || controller.signal.aborted || seq !== spreadsReqSeqRef.current) {
+          return;
+        }
+        setSpreads(body);
+        setSpreadsError(null);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          seq !== spreadsReqSeqRef.current
+        ) {
+          return;
+        }
+        setSpreadsError(apiErrorMessage(err));
+      } finally {
+        if (mountedRef.current && !controller.signal.aborted && seq === spreadsReqSeqRef.current) {
+          setSpreadsLoading(false);
+        }
+      }
+    },
+    [showSpreads, proMode, pairScope],
+  );
+
+  const handleRowSelect = useCallback((row: LiveArbSpreadRow) => {
+    setSelectedRow(row);
+  }, []);
+
+  const handleSort = useCallback(
+    (field: Exclude<ArbSortField, "default">) => {
+      if (sortField === field) {
+        setSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
+      } else {
+        setSortField(field);
+        setSortDir(field === "effective_breakeven_hours" ? "asc" : "desc");
+      }
+    },
+    [sortField],
+  );
+
+  useEffect(() => {
+    if (showWallet) void loadSession();
+    if (showSpreads) void loadSpreads(false);
+  }, [showWallet, showSpreads, loadSession, loadSpreads]);
+
+  useEffect(() => {
+    if (showWallet && session?.authenticated && (selectedAddress || session.address)) {
+      void loadAccount();
+    }
+  }, [showWallet, session?.authenticated, session?.address, selectedAddress, network, loadAccount]);
+
+  useEffect(() => {
+    if (pollSec <= 0) return;
+    return startVisiblePolling(() => {
+      if (showSpreads) void loadSpreads(false);
+      if (showWallet && session?.authenticated) void loadAccount();
+    }, pollSec * 1000, { refreshOnVisible: true });
+  }, [pollSec, showWallet, showSpreads, session?.authenticated, loadSpreads, loadAccount]);
+
+  useEffect(() => {
+    if (!showWallet) return;
+    const eth = window.ethereum;
+    if (!eth?.on) return;
+    const handleAccountsChanged = (accs: unknown) => {
+      if (!Array.isArray(accs) || typeof accs[0] !== "string") return;
+      const next = accs[0];
+      if (session?.authenticated && session.address && next.toLowerCase() !== session.address.toLowerCase()) {
+        setWalletChangedAddr(next);
+      } else {
+        setWalletChangedAddr(null);
+      }
+    };
+    eth.on("accountsChanged", handleAccountsChanged);
+    return () => {
+      eth.removeListener?.("accountsChanged", handleAccountsChanged);
+    };
+  }, [showWallet, session?.authenticated, session?.address]);
+
+  const handleConnectAndSign = useCallback(async () => {
+    setAuthError(null);
+    try {
+      const verifiedSession = await signIn("live_account");
+      if (!mountedRef.current) return;
+      setSelectedAddress(verifiedSession.address || "");
+      setNetwork("mainnet");
+      setWalletChangedAddr(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setAuthError(err instanceof Error ? err.message : String(err));
+    }
+  }, [signIn]);
+
+  const handleLogout = useCallback(async () => {
+    await logout();
+    if (mountedRef.current) {
+      setAccount(null);
+      setSelectedAddress("");
+      setWalletChangedAddr(null);
+    }
+  }, [logout]);
+
+  const filteredSpreads = useMemo((): LiveArbSpreadRow[] => {
+    const rows = Array.isArray(spreads?.rows) ? spreads.rows : [];
+    const q = coinFilter.trim().toUpperCase();
+    const filtered = rows.filter((r) => {
+      if (venueTypeFilter !== "ALL" && r.venue_type !== venueTypeFilter) return false;
+      if (
+        venueFilter !== "ALL" &&
+        r.venue !== venueFilter &&
+        r.leg_a_venue !== venueFilter &&
+        r.leg_b_venue !== venueFilter
+      ) {
+        return false;
+      }
+      if (r.spread_apr_pct < minSpreadApr) return false;
+      if (q && !r.coin.toUpperCase().includes(q)) return false;
+      if (minVolUsd > 0) {
+        const effVolUsd = Math.min(r.hl_vol_m, r.venue_vol_m > 0 ? r.venue_vol_m : r.hl_vol_m) * 1e6;
+        if (effVolUsd < minVolUsd) return false;
+      }
+      if (hideTraps && r.risk_flags?.some((f) => f === "ADVERSE_BASIS" || f === "ORACLE_DECOUPLING")) {
+        return false;
+      }
+      return true;
+    });
+
+    const sorted =
+      sortField === "default"
+        ? filtered
+        : [...filtered].sort((a, b) => {
+            const va = getSortValue(a, sortField);
+            const vb = getSortValue(b, sortField);
+            if (va === null && vb === null) return 0;
+            if (va === null) return 1;
+            if (vb === null) return -1;
+            return sortDir === "asc" ? va - vb : vb - va;
+          });
+
+    if (!bestPerCoin) return sorted;
+    const seen = new Set<string>();
+    return sorted.filter((r) => {
+      if (seen.has(r.coin)) return false;
+      seen.add(r.coin);
+      return true;
+    });
+  }, [
+    spreads,
+    venueTypeFilter,
+    venueFilter,
+    coinFilter,
+    minSpreadApr,
+    minVolUsd,
+    hideTraps,
+    bestPerCoin,
+    sortField,
+    sortDir,
+  ]);
+
+  const pageSize = 60;
+  const [spreadLimit, setSpreadLimit] = useState(pageSize);
+  const visibleSpreads = useMemo(
+    () => filteredSpreads.slice(0, simpleMarket ? spreadLimit : pageSize),
+    [filteredSpreads, simpleMarket, spreadLimit],
+  );
+  const venues = useMemo(() => {
+    const labels = new Map<string, string>();
+    if (venueFilter !== "ALL") labels.set(venueFilter, venueFilter);
+    for (const row of spreads?.rows ?? []) {
+      if (row.leg_a_venue && row.leg_b_venue) {
+        if (row.leg_a_venue !== "hyperliquid") labels.set(row.leg_a_venue, row.leg_a_label ?? row.leg_a_venue);
+        labels.set(row.leg_b_venue, row.leg_b_label ?? row.leg_b_venue);
+      } else {
+        labels.set(row.venue, row.venue_label);
+      }
+    }
+    return Array.from(labels).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [spreads, venueFilter]);
+
+  const selectedRowIndex = useMemo(() => {
+    if (!selectedRow) return -1;
+    return visibleSpreads.findIndex(
+      (r) => r.coin === selectedRow.coin && r.venue === selectedRow.venue && r.short_hl === selectedRow.short_hl,
+    );
+  }, [selectedRow, visibleSpreads]);
+
+  const activeModalRow = useMemo(() => {
+    if (!selectedRow) return null;
+    if (selectedRowIndex >= 0) return visibleSpreads[selectedRowIndex];
+    const fresh = (spreads?.rows ?? []).find(
+      (r) => r.coin === selectedRow.coin && r.venue === selectedRow.venue && r.short_hl === selectedRow.short_hl,
+    );
+    return fresh ?? selectedRow;
+  }, [selectedRow, selectedRowIndex, visibleSpreads, spreads]);
+
+  const availableAccounts = session?.available_accounts ?? [];
+  const summary = account?.summary;
+
+  const coinSearch = (
+    <input
+      type="search"
+      className="input"
+      aria-label={t("Search coin", "Поиск монеты")}
+      placeholder={t("Filter coin...", "Поиск монеты...")}
+      value={coinFilter}
+      onChange={(e) => setCoinFilter(e.target.value)}
+    />
+  );
+
+  const pollControls = (
+    <div className="controls">
+      <span className={`pill ${pollSec > 0 ? "pill-ok" : "pill-warn"}`}>
+        {pollSec > 0 ? t(`● LIVE ${pollSec}s`, `● LIVE ${pollSec}с`) : t("⏸ Paused", "⏸ Пауза")}
+      </span>
+      <select
+        className="select"
+        aria-label={t("Live poll interval", "Интервал живого опроса")}
+        value={pollSec}
+        onChange={(e) => setPollSec(Number(e.target.value))}
+      >
+        <option value={4}>{t("Auto 4s", "Авто 4с")}</option>
+        <option value={10}>{t("Auto 10s", "Авто 10с")}</option>
+        <option value={0}>{t("Paused", "Пауза")}</option>
+      </select>
+      <button
+        type="button"
+        className="btn"
+        onClick={() => {
+          if (showSpreads) void loadSpreads(true);
+          if (showWallet && session?.authenticated) void loadAccount({ force: true });
+        }}
+      >
+        {t("Refresh Now", "Обновить сейчас")}
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="stack" data-testid="live-account-tab">
+      {showWallet && (
+        <>
+          <section className="card">
+            <div className="section-header">
+              <div>
+                <h2 className="section-title">
+                  {t(
+                    "Hyperliquid Live Account (MetaMask / Rabby)",
+                    "Реальный кошелёк Hyperliquid (MetaMask / Rabby)",
+                  )}
+                </h2>
+                <div className="section-sub">
+                  {session?.authenticated
+                    ? t(
+                        `Live updates every ${pollSec || "manual"}s · 0 load when tab is closed`,
+                        `Живое обновление (${pollSec ? `${pollSec}с` : "вручную"}) · 0 нагрузки при закрытой вкладке`,
+                      )
+                    : t(
+                        "Free signature login (zero gas, no private keys, read-only portfolio access)",
+                        "Бесплатный вход по подписи сообщения (0 газа, без приватных ключей, только чтение счёта)",
+                      )}
+                </div>
+              </div>
+
+              {pollControls}
+            </div>
+
+            {authError && (
+              <div className="error-box" role="alert" style={{ marginBottom: 12 }}>
+                <strong>{t("Wallet Auth:", "Авторизация кошелька:")}</strong> {authError}
+              </div>
+            )}
+
+            {walletChangedAddr && (
+              <div className="alert-banner" style={{ marginBottom: 12, padding: "10px 14px" }}>
+                <span>
+                  {t(
+                    `Wallet switched in browser to ${shortAddr(walletChangedAddr)}. `,
+                    `Аккаунт в кошельке переключён на ${shortAddr(walletChangedAddr)}. `,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginLeft: 8 }}
+                  onClick={() => void handleConnectAndSign()}
+                >
+                  {t("Sign in with new wallet", "Войти под новым кошельком")}
+                </button>
+              </div>
+            )}
+
+            {sessionLoading ? (
+              <div className="muted">{t("Checking wallet session...", "Проверка сессии кошелька...")}</div>
+            ) : !session?.authenticated ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div className="muted" style={{ maxWidth: 740, fontSize: 13 }}>
+                  {session?.admin_lock_enabled
+                    ? t(
+                        "Connect an authorized wallet from HL_ADMIN_WALLETS to view live Hyperliquid Mainnet/Testnet balances, open positions, orders, Spot, and HLP shares.",
+                        "Подключите разрешённый кошелёк из HL_ADMIN_WALLETS для просмотра реальных балансов Hyperliquid Mainnet/Testnet, позиций, ордеров, Spot и HLP.",
+                      )
+                    : t(
+                        "Connect MetaMask, Rabby, or any EIP-1193 wallet and sign a free message to view your live Hyperliquid balances, open positions, active orders, Spot, and HLP shares.",
+                        "Подключите MetaMask, Rabby или любой EVM-кошелёк и подпишите бесплатное сообщение, чтобы сразу видеть свои реальные балансы Hyperliquid, позиции, ордера, Spot и HLP.",
+                      )}
+                </div>
+                <button
+                  type="button"
+                  className="btn tab-active"
+                  disabled={authBusy}
+                  onClick={() => void handleConnectAndSign()}
+                  data-testid="connect-wallet-btn"
+                >
+                  {authBusy
+                    ? t("Waiting for wallet signature...", "Ожидание подписи в кошельке...")
+                    : t("Connect Wallet & Sign", "Подключить MetaMask и войти")}
+                </button>
+              </div>
+            ) : (
+              <div className="controls" style={{ justifyContent: "space-between" }}>
+                <div className="controls">
+                  <span className="pill pill-info" title={session.address || ""}>
+                    {shortAddr(session.address)}
+                  </span>
+                  <span className={`badge ${session.is_admin ? "badge-ok" : "badge-cyan"}`}>
+                    {session.is_admin ? t("Admin Access", "Админ-доступ") : t("Verified Wallet", "Подтверждённый адрес")}
+                  </span>
+
+                  <div className="segmented" role="group" aria-label={t("Hyperliquid network", "Сеть Hyperliquid")}>
+                    {(["mainnet", "testnet"] as const).map((net) => (
+                      <button
+                        key={net}
+                        type="button"
+                        className={`btn btn-sm ${network === net ? "tab-active" : ""}`}
+                        onClick={() => {
+                          if (net !== network) {
+                            setAccount(null);
+                            setAccountError(null);
+                            setNetwork(net);
+                          }
+                        }}
+                      >
+                        {net === "mainnet" ? "Mainnet" : "Testnet"}
+                      </button>
+                    ))}
+                  </div>
+
+                  {availableAccounts.length > 1 && (
+                    <select
+                      className="select"
+                      aria-label={t("Tracked wallet", "Выбор кошелька")}
+                      value={selectedAddress}
+                      onChange={(e) => {
+                        const nextAddr = e.target.value;
+                        setAccount(null);
+                        setAccountError(null);
+                        setSelectedAddress(nextAddr);
+                        const meta = availableAccounts.find((a) => a.address.toLowerCase() === nextAddr.toLowerCase());
+                        if (meta?.default_network === "testnet" || meta?.default_network === "mainnet") {
+                          setNetwork(meta.default_network);
+                        }
+                      }}
+                    >
+                      {availableAccounts.map((acc) => (
+                        <option key={acc.address} value={acc.address}>
+                          {acc.label} ({shortAddr(acc.address)})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <div className="controls">
+                  {account && (
+                    <span className="muted mono" style={{ fontSize: 12 }}>
+                      {account.observed_at_utc}
+                      {account.cache_hit ? ` (${t("cached", "кэш")} ${fx(account.cache_age_s, 1, "s")})` : ""}
+                    </span>
+                  )}
+                  <button type="button" className="btn btn-sm" onClick={() => void handleLogout()}>
+                    {t("Sign Out", "Выйти")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {session?.authenticated && (
+            <>
+              {accountError && (
+                <div className="error-box" role="alert">
+                  <strong>{t("Hyperliquid Live API:", "Ошибка чтения Hyperliquid:")}</strong> {accountError}
+                </div>
+              )}
+
+              {accountLoading && !account && (
+                <div className="card muted">
+                  {t(
+                    "Fetching live Hyperliquid clearinghouse & spot state...",
+                    "Загрузка живых балансов и позиций с Hyperliquid...",
+                  )}
+                </div>
+              )}
+
+              {account && summary && (
+                <>
+                  {account.degraded_sections && account.degraded_sections.length > 0 && (
+                    <div className="alert-banner" role="status" style={{ padding: "10px 14px" }}>
+                      <strong>{t("Partial Hyperliquid feed:", "Частичный ответ Hyperliquid:")}</strong>{" "}
+                      {t(
+                        `Temporarily unavailable sections (${account.degraded_sections.join(", ")}); affected totals are shown as —.`,
+                        `Временно недоступны секции (${account.degraded_sections.join(", ")}); зависимые суммы показаны как —.`,
+                      )}
+                    </div>
+                  )}
+
+                  <div className="kpi-grid">
+                    <div className="card">
+                      <div className="kpi-label">{t("Total Net Worth", "Чистый капитал (Net Worth)")}</div>
+                      <div className="kpi-value">{fmtUsd(summary.total_net_worth_usd)}</div>
+                      <div className="kpi-sub">
+                        <span className="badge badge-cyan" style={{ marginRight: 6 }}>
+                          {account.is_unified_account ? "Unified" : "Standard"}
+                        </span>
+                        {account.network.toUpperCase()} · {shortAddr(account.account_address)}
+                      </div>
+                    </div>
+
+                    <div className="card">
+                      <div className="kpi-label">{t("Perp Equity & PnL", "Фьючерсный капитал и PnL")}</div>
+                      <div className="kpi-value">{fmtUsd(summary.perp_equity_usd)}</div>
+                      <div className={`kpi-sub ${signCls(summary.unrealized_pnl_usd)}`}>
+                        {t("Open PnL", "Текущий PnL")}: {fmtSignedUsd(summary.unrealized_pnl_usd)}
+                      </div>
+                    </div>
+
+                    <div className="card">
+                      <div className="kpi-label">{t("Free Margin & Leverage", "Свободно и плечо")}</div>
+                      <div className="kpi-value">{fmtUsd(summary.free_margin_usd)}</div>
+                      <div className="kpi-sub">
+                        {t("Leverage", "Плечо")} {fx(summary.gross_leverage, 2, "x")} ·{" "}
+                        {t("Used", "В марже")}: {fmtUsd(summary.margin_used_usd)}
+                      </div>
+                    </div>
+
+                    <div className="card">
+                      <div className="kpi-label">{t("Spot & Vaults (HLP)", "Spot и хранилища (HLP)")}</div>
+                      <div className="kpi-value">
+                        {(() => {
+                          const spotPart = account.is_unified_account ? summary.spot_non_usdc_usd : summary.spot_total_usd;
+                          return spotPart !== null && summary.vaults_equity_usd !== null
+                            ? fmtUsd(spotPart + summary.vaults_equity_usd)
+                            : "—";
+                        })()}
+                      </div>
+                      <div className="kpi-sub">
+                        Spot:{" "}
+                        {fmtUsd(account.is_unified_account ? summary.spot_non_usdc_usd : summary.spot_total_usd)} ·
+                        Vaults: {fmtUsd(summary.vaults_equity_usd)}
+                      </div>
+                    </div>
+
+                    {proMode && (
+                      <div className="card">
+                        <div className="kpi-label">{t("Active Exposure", "Позиции и ордера")}</div>
+                        <div className="kpi-value">
+                          {summary.open_positions_count} / {summary.open_orders_count ?? "—"}
+                        </div>
+                        <div className="kpi-sub">
+                          {t("Gross Notional", "Номинал")}: {fmtUsd(summary.gross_notional_usd)} · Δ{" "}
+                          {fmtSignedUsd(summary.net_delta_usd, 0)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Clean tabbed wallet details in wallet viewMode, or full expanded in legacy full mode */}
+                  {viewMode === "wallet" ? (
+                    <section className="card">
+                      <div className="subtabs" role="group" aria-label={t("Account details", "Детали счёта")}>
+                        {(
+                          [
+                            ["positions", `${t("Positions", "Открытые позиции")} (${account.positions.length})`],
+                            ["orders", `${t("Active Orders", "Активные ордера")} (${account.open_orders.length})`],
+                            [
+                              "balances",
+                              `${t("Spot & HLP", "Spot и HLP")} (${account.spot_balances.length + account.vaults.length + account.subaccounts.length})`,
+                            ],
+                            ["fills", `${t("Trade History", "История сделок")} (${account.recent_fills.length})`],
+                          ] as Array<[WalletSubTab, string]>
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`subtab ${walletSubTab === id ? "subtab-active" : ""}`}
+                            onClick={() => setWalletSubTab(id)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {walletSubTab === "positions" && (
+                        <>
+                          {account.positions.length === 0 ? (
+                            <div className="muted">
+                              {t(
+                                "No open perpetual positions on this account.",
+                                "На этом счёте сейчас нет открытых фьючерсных позиций.",
+                              )}
+                            </div>
+                          ) : (
+                            <div className="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>{t("Asset", "Актив")}</th>
+                                    <th>{t("Direction", "Направление")}</th>
+                                    <th className="num">{t("Notional", "Объём")}</th>
+                                    <th className="num">{t("Entry → Current", "Вход → Текущая")}</th>
+                                    <th className="num">{t("Liquidation Safety", "Запас до ликв.")}</th>
+                                    <th className="num">{t("Funding Rate", "Ставка фандинга")}</th>
+                                    <th className="num">{t("Profit (PnL)", "Прибыль (PnL)")}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {account.positions.map((pos) => {
+                                    const bufPct = liqBufferPct(pos.mark_px, pos.liquidation_px);
+                                    return (
+                                      <tr key={pos.coin}>
+                                        <td className="mono">
+                                          <strong>{pos.coin}</strong>{" "}
+                                          {proMode && (
+                                            <span className="badge">
+                                              {pos.leverage_type === "isolated" ? "ISO" : "CROSS"} {pos.leverage_value}x
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td>
+                                          <span className={`badge ${pos.side === "LONG" ? "badge-ok" : "badge-danger"}`}>
+                                            {pos.side === "LONG" ? t("LONG", "ЛОНГ") : t("SHORT", "ШОРТ")}
+                                          </span>
+                                        </td>
+                                        <td className="num">{fmtUsd(pos.position_value_usd)}</td>
+                                        <td className="num">
+                                          {fmtPx(pos.entry_px)} → {fmtPx(pos.mark_px)}
+                                        </td>
+                                        <td className={`num ${bufPct !== null && bufPct < 15 ? "warn" : "pos"}`}>
+                                          {pos.liquidation_px
+                                            ? `${bufPct !== null ? `${fmtPct(bufPct, 0, false)} ` : ""}(${fmtPx(pos.liquidation_px)})`
+                                            : t("Safe", "Без ликв.")}
+                                        </td>
+                                        <td className={`num ${signCls(pos.funding_apr_pct)}`}>
+                                          {fmtPct(pos.funding_apr_pct, 1)}
+                                        </td>
+                                        <td className={`num ${signCls(pos.unrealized_pnl_usd)}`}>
+                                          {fmtSignedUsd(pos.unrealized_pnl_usd)}
+                                          {pos.roe_pct !== null ? ` (${fmtPct(pos.roe_pct, 1)})` : ""}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {walletSubTab === "orders" && (
+                        <>
+                          {account.open_orders.length === 0 ? (
+                            <div className="muted">
+                              {t("No active resting orders on the book.", "Нет активных заявок в стакане.")}
+                            </div>
+                          ) : (
+                            <div className="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>{t("Coin", "Монета")}</th>
+                                    <th>{t("Side", "Сторона")}</th>
+                                    <th>{t("Type", "Тип")}</th>
+                                    <th className="num">{t("Limit Px", "Цена")}</th>
+                                    <th className="num">{t("Size", "Размер")}</th>
+                                    <th className="num">{t("Notional", "Сумма")}</th>
+                                    <th>{t("Placed UTC", "Время UTC")}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {account.open_orders.map((oo, idx) => (
+                                    <tr key={String(oo.oid ?? idx)}>
+                                      <td className="mono">
+                                        <strong>{oo.coin}</strong>
+                                      </td>
+                                      <td>
+                                        <span className={`badge ${oo.side === "BUY" ? "badge-ok" : "badge-danger"}`}>
+                                          {oo.side}
+                                        </span>
+                                      </td>
+                                      <td>
+                                        <span className="badge">{oo.order_type}</span>
+                                        {oo.is_alo && (
+                                          <span className="badge badge-cyan" style={{ marginLeft: 4 }}>
+                                            ALO
+                                          </span>
+                                        )}
+                                        {oo.reduce_only && (
+                                          <span className="badge badge-warn" style={{ marginLeft: 4 }}>
+                                            Reduce-Only
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="num">{fmtPx(oo.limit_px)}</td>
+                                      <td className="num">
+                                        {oo.sz} <span className="muted">/ {oo.orig_sz}</span>
+                                      </td>
+                                      <td className="num">{fmtUsd(oo.notional_usd)}</td>
+                                      <td className="mono muted">{oo.timestamp_utc ?? "—"}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {walletSubTab === "balances" && (
+                        <>
+                          {account.spot_balances.length === 0 &&
+                          account.vaults.length === 0 &&
+                          account.subaccounts.length === 0 ? (
+                            <div className="muted">
+                              {t(
+                                "No Spot tokens, vault shares, or subaccounts.",
+                                "Нет токенов на Spot, долей в хранилищах или субаккаунтов.",
+                              )}
+                            </div>
+                          ) : (
+                            <div className="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>{t("Asset / Vault", "Актив / Хранилище")}</th>
+                                    <th className="num">{t("Balance", "Баланс")}</th>
+                                    <th className="num">{t("Locked", "Заблокировано")}</th>
+                                    <th className="num">{t("Value USD", "Оценка USD")}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {account.spot_balances.map((b) => (
+                                    <tr key={`spot-${b.coin}`}>
+                                      <td className="mono">
+                                        <strong>{b.coin}</strong> <span className="badge">SPOT</span>
+                                      </td>
+                                      <td className="num">
+                                        {fmtGrouped(b.total, 4)}
+                                      </td>
+                                      <td className="num muted">
+                                        {fmtGrouped(b.hold, 4)}
+                                      </td>
+                                      <td className="num">{fmtUsd(b.value_usd)}</td>
+                                    </tr>
+                                  ))}
+                                  {account.vaults.map((v) => (
+                                    <tr key={`vault-${v.vault_address}`}>
+                                      <td className="mono">
+                                        <strong>{v.name}</strong>{" "}
+                                        <span className={`badge ${v.is_hlp ? "badge-ok" : "badge-cyan"}`}>VAULT</span>
+                                      </td>
+                                      <td className="num">—</td>
+                                      <td className="num muted">—</td>
+                                      <td className="num">{fmtUsd(v.equity_usd)}</td>
+                                    </tr>
+                                  ))}
+                                  {account.subaccounts.map((sa) => (
+                                    <tr key={`sub-${sa.address}`}>
+                                      <td className="mono">
+                                        <strong>{sa.name}</strong>{" "}
+                                        <span className="badge">SUB ({shortAddr(sa.address)})</span>
+                                      </td>
+                                      <td className="num">—</td>
+                                      <td className="num muted">—</td>
+                                      <td className="num">{fmtUsd(sa.equity_usd)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {walletSubTab === "fills" && (
+                        <>
+                          {account.recent_fills.length === 0 ? (
+                            <div className="muted">{t("No recent fills.", "Сделок пока нет.")}</div>
+                          ) : (
+                            <div className="table-wrap">
+                              <table>
+                                <thead>
+                                  <tr>
+                                    <th>{t("Coin", "Монета")}</th>
+                                    <th>{t("Side", "Сторона")}</th>
+                                    <th className="num">{t("Px", "Цена")}</th>
+                                    <th className="num">{t("Notional", "Объём")}</th>
+                                    <th className="num">{t("Fee", "Комиссия")}</th>
+                                    <th className="num">{t("Closed PnL", "PnL")}</th>
+                                    <th>{t("UTC", "Время")}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {account.recent_fills.map((fl, idx) => (
+                                    <tr key={String(fl.tid ?? idx)}>
+                                      <td className="mono">
+                                        <strong>{fl.coin}</strong>{" "}
+                                        <span className={`badge ${fl.is_maker ? "badge-cyan" : ""}`}>
+                                          {fl.is_maker ? "Maker" : "Taker"}
+                                        </span>
+                                      </td>
+                                      <td>
+                                        <span className={`badge ${fl.side === "BUY" ? "badge-ok" : "badge-danger"}`}>
+                                          {fl.dir || fl.side}
+                                        </span>
+                                      </td>
+                                      <td className="num">{fmtPx(fl.px)}</td>
+                                      <td className="num">{fmtUsd(fl.notional_usd)}</td>
+                                      <td className="num muted">
+                                        {fl.fee_usd !== null
+                                          ? fmtUsd(fl.fee_usd, 3)
+                                          : `${fmtGrouped(fl.fee_raw ?? 0, 4)} ${fl.fee_token}`}
+                                      </td>
+                                      <td className={`num ${signCls(fl.closed_pnl_usd, 3)}`}>
+                                        {fmtSignedUsd(fl.closed_pnl_usd, 3)}
+                                      </td>
+                                      <td className="mono muted">{fl.time_utc?.slice(11, 19) ?? "—"}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </section>
+                  ) : (
+                    <>
+                      {/* Legacy full view used by standalone LiveAccountTab tests */}
+                      <section className="card">
+                        <h3 className="section-title" style={{ marginBottom: 10 }}>
+                          {t("Open Perpetual Positions", "Открытые фьючерсные позиции")} ({account.positions.length})
+                        </h3>
+                        {account.positions.length === 0 ? (
+                          <div className="muted">
+                            {t("No open perpetual positions on this account.", "Нет открытых фьючерсных позиций.")}
+                          </div>
+                        ) : (
+                          <div className="table-wrap">
+                            <table>
+                              <thead>
+                                <tr>
+                                  <th>{t("Coin", "Монета")}</th>
+                                  <th>{t("Side", "Сторона")}</th>
+                                  <th className="num">{t("Notional", "Номинал")}</th>
+                                  <th className="num">{t("Entry Px", "Вход")}</th>
+                                  <th className="num">{t("Mark / Oracle", "Mark / Oracle")}</th>
+                                  <th className="num">{t("uPnL (ROE)", "uPnL (ROE)")}</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {account.positions.map((pos) => (
+                                  <tr key={pos.coin}>
+                                    <td className="mono">
+                                      <strong>{pos.coin}</strong>
+                                    </td>
+                                    <td>
+                                      <span className={`badge ${pos.side === "LONG" ? "badge-ok" : "badge-danger"}`}>
+                                        {pos.side}
+                                      </span>
+                                    </td>
+                                    <td className="num">{fmtUsd(pos.position_value_usd)}</td>
+                                    <td className="num">{fmtPx(pos.entry_px)}</td>
+                                    <td className="num">
+                                      {fmtPx(pos.mark_px)} / {fmtPx(pos.oracle_px)}
+                                    </td>
+                                    <td className={`num ${signCls(pos.unrealized_pnl_usd)}`}>
+                                      {fmtSignedUsd(pos.unrealized_pnl_usd)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </section>
+
+                      <section className="card">
+                        <h3 className="section-title" style={{ marginBottom: 10 }}>
+                          {t("Resting Open Orders", "Активные ордера")} ({account.open_orders.length})
+                        </h3>
+                        {account.open_orders.map((oo, idx) => (
+                          <div key={String(oo.oid ?? idx)} className="mono" style={{ fontSize: 13 }}>
+                            <strong>{oo.coin}</strong> · {oo.side} · {fmtPx(oo.limit_px)}{" "}
+                            {oo.is_alo && <span className="badge badge-cyan">ALO</span>}{" "}
+                            {oo.reduce_only && <span className="badge badge-warn">Reduce-Only</span>}
+                          </div>
+                        ))}
+                      </section>
+
+                      <section className="card">
+                        <h3 className="section-title" style={{ marginBottom: 10 }}>
+                          {t("Spot & Vaults", "Spot и хранилища")}
+                        </h3>
+                        {account.vaults.map((v) => (
+                          <div key={v.vault_address} className="mono" style={{ fontSize: 13 }}>
+                            <strong>{v.name}</strong>: {fmtUsd(v.equity_usd)}
+                          </div>
+                        ))}
+                      </section>
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {showSpreads && (
+        <section className={simpleMarket ? "market-quotes" : "card"} data-testid="live-arb-spreads-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">
+                {simpleMarket ? t("Exchange data", "Данные бирж") : t(
+                  "Live Cross-Exchange Arbitrage Spreads (8 Exchanges)",
+                  "Живые межбиржевые арбитражные спреды (8 бирж)",
+                )}
+              </h2>
+              <div className="section-sub">
+                {spreads
+                  ? (() => {
+                      const venuesOk = Array.isArray(spreads.venues_ok) ? spreads.venues_ok : [];
+                      const failedEntries = Object.entries(spreads.venues_failed ?? {});
+                      const staleEntries = Object.entries(spreads.venues_stale ?? {});
+                      return (
+                        <div className="controls" style={{ gap: 6, marginTop: 2 }}>
+                          <span>
+                            {simpleMarket
+                              ? t(`Active feeds · ${fmtInt(venuesOk.length)} · ${spreads.observed_at_utc ?? "—"}`,
+                                  `Активных бирж · ${fmtInt(venuesOk.length)} · ${spreads.observed_at_utc ?? "—"}`)
+                              : t(
+                              `Updated ${spreads.observed_at_utc ?? "—"} · ${venuesOk.length} live feeds (${venuesOk.join(", ")})`,
+                              `Обновлено ${spreads.observed_at_utc ?? "—"} · активных бирж: ${venuesOk.length} (${venuesOk.join(", ")})`,
+                            )}
+                          </span>
+                          {failedEntries.map(([v, err]) => (
+                            <span key={`fail-${v}`} className="badge badge-danger" title={err}>
+                              {t("Failed", "Ошибка")}: {v}
+                            </span>
+                          ))}
+                          {staleEntries.map(([v, ageS]) => (
+                            <span key={`stale-${v}`} className="badge badge-warn">
+                              {t("Stale", "Устарел")}: {v} ({Math.round(ageS)}
+                              {t("s", "с")})
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()
+                  : t(
+                      "Fetching live quotes from Hyperliquid, CEX, and Perp-DEX venues...",
+                      "Запрос живых котировок и фандинга с бирж...",
+                    )}
+              </div>
+            </div>
+
+            {viewMode === "spreads" && pollControls}
+          </div>
+
+          {simpleMarket && (
+            <div className="catalog-tools">
+              {coinSearch}
+              <button type="button" aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>
+                {t("Filters", "Фильтры")} {filtersOpen ? "−" : "+"}
+              </button>
+              {spreads && <span className="market-count">
+                {t("APR from", "Ставка от")} {fmtPct(minSpreadApr, 1, false)} · {t("Pairs shown", "Показано пар")} · {fmtInt(visibleSpreads.length)} / {fmtInt(filteredSpreads.length)}
+              </span>}
+            </div>
+          )}
+          <div hidden={simpleMarket && !filtersOpen}>
+          {/* One-click Smart Filter Presets */}
+          <div className="scanner-presets" role="group" aria-label={t("Quick filter presets", "Быстрые пресеты фильтров")} data-testid="scanner-presets">
+            <span className="section-sub">{t("Presets:", "Пресеты:")}</span>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                venueTypeFilter === "ALL" && venueFilter === "ALL" && !hideTraps && !bestPerCoin && minSpreadApr === 10 && minVolUsd === 0
+                  ? "tab-active"
+                  : ""
+              }`}
+              onClick={() => {
+                setVenueTypeFilter("ALL");
+                setVenueFilter("ALL");
+                setCoinFilter("");
+                setMinSpreadApr(10);
+                setMinVolUsd(0);
+                setHideTraps(false);
+                setBestPerCoin(false);
+                setSortField("default");
+                setSortDir("desc");
+              }}
+            >
+              {t("All Spreads", "Все спреды")}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                hideTraps && bestPerCoin && sortField === "quality_score" ? "tab-active" : ""
+              }`}
+              onClick={() => {
+                setVenueTypeFilter("ALL");
+                setVenueFilter("ALL");
+                setMinSpreadApr(15);
+                setMinVolUsd(0);
+                setHideTraps(true);
+                setBestPerCoin(true);
+                setSortField("quality_score");
+                setSortDir("desc");
+              }}
+            >
+              {t("⭐ Best Clean (1/coin)", "⭐ Лучшие без ловушек")}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                hideTraps && bestPerCoin && sortField === "effective_breakeven_hours" && sortDir === "asc"
+                  ? "tab-active"
+                  : ""
+              }`}
+              onClick={() => {
+                setVenueTypeFilter("ALL");
+                setVenueFilter("ALL");
+                setMinSpreadApr(15);
+                setMinVolUsd(0);
+                setHideTraps(true);
+                setBestPerCoin(true);
+                setSortField("effective_breakeven_hours");
+                setSortDir("asc");
+              }}
+            >
+              {t("⚡ Fastest Payback", "⚡ Быстрая окупаемость")}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${
+                venueTypeFilter === "CEX" && hideTraps && minVolUsd >= 1_000_000 ? "tab-active" : ""
+              }`}
+              onClick={() => {
+                setVenueTypeFilter("CEX");
+                setVenueFilter("ALL");
+                setMinSpreadApr(10);
+                setMinVolUsd(1_000_000);
+                setHideTraps(true);
+                setBestPerCoin(true);
+                setSortField("spread_apr_pct");
+                setSortDir("desc");
+              }}
+            >
+              {t("🏛 Liquid CEX × HL", "🏛 Ликвидные CEX × HL")}
+            </button>
+          </div>
+
+          <div className="controls" style={{ marginBottom: 12 }}>
+            <div className="segmented" role="group" aria-label={t("Venue type", "Тип биржи")}>
+              {(["ALL", "CEX", "DEX"] as const).map((vt) => (
+                <button
+                  key={vt}
+                  type="button"
+                  className={`btn btn-sm ${venueTypeFilter === vt ? "tab-active" : ""}`}
+                  onClick={() => setVenueTypeFilter(vt)}
+                >
+                  {vt === "ALL" ? t("All", "Все") : vt}
+                </button>
+              ))}
+            </div>
+
+            {proMode && (
+              <div className="segmented" role="group" aria-label={t("Pair scope", "Охват пар")}>
+                {(
+                  [
+                    ["hl", t("HL pairs", "Только HL")],
+                    ["all", t("All 8×8", "Все 8×8")],
+                  ] as const
+                ).map(([scope, label]) => (
+                  <button
+                    key={scope}
+                    type="button"
+                    className={`btn btn-sm ${pairScope === scope ? "tab-active" : ""}`}
+                    onClick={() => setPairScope(scope)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <select
+              className="select"
+              aria-label={t("Counter venue", "Встречная биржа")}
+              value={venueFilter}
+              onChange={(e) => setVenueFilter(e.target.value)}
+            >
+              <option value="ALL">{t("All Venues", "Все площадки")}</option>
+              {venues.map(([id, label]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+
+            <select
+              className="select"
+              aria-label={t("Minimum spread APR", "Мин. спред APR")}
+              value={minSpreadApr}
+              onChange={(e) => setMinSpreadApr(Number(e.target.value))}
+            >
+              <option value={0}>{t("Min 0% APR", "От 0% APR")}</option>
+              <option value={10}>{t("Min 10% APR", "От 10% APR")}</option>
+              <option value={25}>{t("Min 25% APR", "От 25% APR")}</option>
+              <option value={50}>{t("Min 50% APR", "От 50% APR")}</option>
+            </select>
+
+            <select
+              className="select"
+              aria-label={t("Minimum 24h liquidity", "Мин. объём 24ч")}
+              value={minVolUsd}
+              onChange={(e) => setMinVolUsd(Number(e.target.value))}
+            >
+              <option value={0}>{t("Liq: All", "Объём: Все")}</option>
+              <option value={250000}>{t("Liq ≥ $250k", "Объём ≥ $250k")}</option>
+              <option value={1000000}>{t("Liq ≥ $1M", "Объём ≥ $1M")}</option>
+              <option value={5000000}>{t("Liq ≥ $5M", "Объём ≥ $5M")}</option>
+              <option value={10000000}>{t("Liq ≥ $10M", "Объём ≥ $10M")}</option>
+            </select>
+
+            {!simpleMarket && coinSearch}
+
+            <label className="checkbox-label">
+              <input type="checkbox" checked={hideTraps} onChange={(e) => setHideTraps(e.target.checked)} />
+              <span>{t("Hide traps", "Скрыть ловушки")}</span>
+            </label>
+
+            <label className="checkbox-label">
+              <input type="checkbox" checked={bestPerCoin} onChange={(e) => setBestPerCoin(e.target.checked)} />
+              <span>{t("Best per coin", "Лучшая на монету")}</span>
+            </label>
+          </div>
+
+          </div>
+          {spreadsError && (
+            <div className="error-box" role="alert" style={{ marginBottom: 12 }}>
+              <strong>{t("Live Spreads:", "Живые спреды:")}</strong> {spreadsError}
+            </div>
+          )}
+
+          {spreadsLoading && !spreads ? (
+            <div className="muted">
+              {t(
+                "Loading funding rates and price differences...",
+                "Загружаем ставки фандинга и разницу цен…",
+              )}
+            </div>
+          ) : filteredSpreads.length === 0 ? (
+            <div className="muted">
+              {t("No cross-exchange pairs match current filters.", "Нет межбиржевых пар под выбранные фильтры.")}
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className={simpleMarket ? "market-table" : undefined}>
+                <thead>
+                  <tr>
+                    <th>{t("Coin", "Монета")}</th>
+                    <th
+                      className="sortable-th"
+                      onClick={() => handleSort("quality_score")}
+                      title={t("Sort by quality score", "Сортировать по качеству")}
+                    >
+                      <span>{t("Grade", "Оценка")}</span>
+                      {sortField === "quality_score" && (
+                        <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                      )}
+                    </th>
+                    <th>{t("Venue", "Площадка")}</th>
+                    <th>{simpleMarket ? t("Direction", "Направление") : t("Strategy Action", "Что делать")}</th>
+                    {proMode && <th className="num">{t("HL Mark", "HL Mark")}</th>}
+                    {proMode && <th className="num">{t("Venue Mark", "Mark биржи")}</th>}
+                    {proMode && (
+                      <th
+                        className="num sortable-th"
+                        onClick={() => handleSort("favorable_basis_bps")}
+                      >
+                        <span>{t("Entry Basis", "Базис входа")}</span>
+                        {sortField === "favorable_basis_bps" && (
+                          <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                        )}
+                      </th>
+                    )}
+                    {proMode && <th className="num">{t("HL APR", "HL APR")}</th>}
+                    {proMode && <th className="num">{t("Venue APR", "APR биржи")}</th>}
+                    <th className="num sortable-th" onClick={() => handleSort("spread_apr_pct")}>
+                      <span>{t("Gross Spread APR", simpleMarket ? "Спред годовых" : "Валовый спред APR")}</span>
+                      {sortField === "spread_apr_pct" && (
+                        <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                      )}
+                    </th>
+                    <th className="num sortable-th" onClick={() => handleSort("effective_breakeven_hours")}>
+                      <span>{t("Fee Payback", "Окупаемость")}</span>
+                      {sortField === "effective_breakeven_hours" && (
+                        <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                      )}
+                    </th>
+                    <th className="num sortable-th" onClick={() => handleSort("hl_vol_m")}>
+                      <span>{t("24h Liquidity", "Объём 24ч")}</span>
+                      {sortField === "hl_vol_m" && (
+                        <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                      )}
+                    </th>
+                    {proMode && (
+                      <th className="num sortable-th" onClick={() => handleSort("hl_oi_m")}>
+                        <span>{t("Open Interest", "Открытый интерес")}</span>
+                        {sortField === "hl_oi_m" && (
+                          <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>
+                        )}
+                      </th>
+                    )}
+                    {proMode && <th className="num">{t("Funding Cadence", "Фандинг")}</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleSpreads.map((row) => {
+                    const isSelected =
+                      selectedRow?.coin === row.coin &&
+                      selectedRow?.venue === row.venue &&
+                      selectedRow?.short_hl === row.short_hl;
+                    const effPayback = row.effective_breakeven_hours ?? row.breakeven_hours;
+                    const paybackTitle =
+                      row.effective_breakeven_hours !== undefined &&
+                      row.effective_breakeven_hours !== null &&
+                      row.breakeven_hours !== null &&
+                      Math.abs(row.effective_breakeven_hours - row.breakeven_hours) >= 0.05
+                        ? t(
+                            `Fee-only: ~${fx(row.breakeven_hours, 1, "h")} · Effective (with basis): ~${fx(row.effective_breakeven_hours, 1, "h")}`,
+                            `Только комиссии: ~${fx(row.breakeven_hours, 1, "ч")} · С учётом базиса: ~${fx(row.effective_breakeven_hours, 1, "ч")}`,
+                          )
+                        : undefined;
+                    const countdown = fmtCountdown(row.next_venue_funding_ms, t);
+                    const legs = row.direction.split(" / ");
+
+                    return (
+                      <tr
+                        key={`${row.coin}-${row.venue}-${row.short_hl ? "s" : "l"}`}
+                        className={`tr-clickable ${isSelected ? "tr-selected" : ""}`.trim()}
+                        tabIndex={0}
+                        onClick={() => handleRowSelect(row)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleRowSelect(row);
+                          }
+                        }}
+                        title={t(
+                          "Click to open spread details, chart & L2 simulator",
+                          "Нажмите, чтобы открыть детали, график спреда и симулятор L2",
+                        )}
+                      >
+                        <td className="mono">
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <strong>{row.coin}</strong>
+                            {proMode && typeof row.streak_ticks === "number" && row.streak_ticks >= 2 && (
+                              <span
+                                className="badge badge-cyan"
+                                title={t(`Stable for ${row.streak_ticks} scans`, `Стабилен ${row.streak_ticks} сканов подряд`)}
+                              >
+                                🔥 {row.streak_ticks}
+                              </span>
+                            )}
+                          </div>
+                          {Array.isArray(row.risk_flags) && row.risk_flags.length > 0 && (
+                            <div className="risk-badges">
+                              {row.risk_flags.map((flag) => {
+                                if (flag === "ADVERSE_BASIS") {
+                                  return (
+                                    <span key={flag} className="badge badge-danger">
+                                      {t("⚠️ Basis", "⚠️ Базис")}
+                                    </span>
+                                  );
+                                }
+                                if (flag === "ORACLE_DECOUPLING") {
+                                  return (
+                                    <span key={flag} className="badge badge-danger">
+                                      {t("⚠️ Oracle", "⚠️ Оракул")}
+                                    </span>
+                                  );
+                                }
+                                if (flag === "THIN_OI" || flag === "LOW_OI") {
+                                  return (
+                                    <span key={flag} className="badge badge-warn">
+                                      {t("⚠️ OI", "⚠️ OI")}
+                                    </span>
+                                  );
+                                }
+                                if (flag === "FUNDING_CADENCE_MISMATCH" || flag === "INTERVAL_MISMATCH") {
+                                  return (
+                                    <span key={flag} className="badge badge-warn">
+                                      {`⏱ ${row.hl_funding_interval_h ?? 1}${t("h", "ч")}/${row.venue_funding_interval_h ?? 4}${t("h", "ч")}`}
+                                    </span>
+                                  );
+                                }
+                                if (flag === "WIDE_BBO") {
+                                  return (
+                                    <span key={flag} className="badge badge-warn">
+                                      {t("⚠️ BBO", "⚠️ BBO")}
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <span key={flag} className="badge">
+                                    {flag}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          {row.quality_grade ? (
+                            <span
+                              className={`badge ${gradeBadgeClass(row.quality_grade)}`}
+                              title={
+                                typeof row.quality_score === "number"
+                                  ? `${t("Score", "Балл")}: ${fmtInt(row.quality_score)}`
+                                  : undefined
+                              }
+                            >
+                              {row.quality_grade}
+                            </span>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                        <td>
+                          <span className={`badge ${row.venue_type === "CEX" ? "badge-warn" : "badge-cyan"}`}>
+                            {row.venue_type}
+                          </span>{" "}
+                          {row.venue_label}
+                        </td>
+                        <td className="mono">
+                          {legs.length === 2 ? (
+                            <>
+                              <span className={/^short/i.test(legs[0].trim()) ? "neg" : "pos"}>{legs[0]}</span>
+                              {" / "}
+                              <span className={/^short/i.test(legs[1].trim()) ? "neg" : "pos"}>{legs[1]}</span>
+                            </>
+                          ) : (
+                            row.direction
+                          )}
+                        </td>
+                        {proMode && <td className="num">{fmtPx((row as LiveArbSpreadRow & { leg_a_mark_px?: number | null }).leg_a_mark_px ?? row.hl_mark_px)}</td>}
+                        {proMode && <td className="num">{fmtPx(row.venue_mark_px)}</td>}
+                        {proMode && (
+                          <td className={`num ${signCls(row.favorable_basis_bps, 1)}`}>
+                            {fmtBps(row.favorable_basis_bps, 1, true)}
+                          </td>
+                        )}
+                        {proMode && (
+                          <td className={`num ${signCls((row as LiveArbSpreadRow & { leg_a_apr_pct?: number | null }).leg_a_apr_pct ?? row.hl_apr_pct, 1)}`}>
+                            {fmtPct((row as LiveArbSpreadRow & { leg_a_apr_pct?: number | null }).leg_a_apr_pct ?? row.hl_apr_pct, 1)}
+                          </td>
+                        )}
+                        {proMode && (
+                          <td className={`num ${signCls(row.venue_apr_pct, 1)}`}>{fmtPct(row.venue_apr_pct, 1)}</td>
+                        )}
+                        <td className="num pos">
+                          {simpleMarket && <small>{t("Annualized gap", "Спред годовых")}</small>}
+                          <strong>{fmtPct(row.spread_apr_pct, 1)}</strong>
+                        </td>
+                        <td className="num" title={paybackTitle}>
+                          {simpleMarket && <small>{t("Payback", "Окупаемость")}</small>}
+                          {effPayback != null ? `~${fx(effPayback, 1, t("h", "ч"))}` : "—"}
+                        </td>
+                        <td className="num muted">
+                          {fmtUsd(row.hl_vol_m * 1e6)} / {fmtUsd(row.venue_vol_m * 1e6)}
+                        </td>
+                        {proMode && (
+                          <td className="num muted">
+                            {row.hl_oi_m != null && !row.hl_oi_missing ? fmtUsd(row.hl_oi_m * 1e6) : "—"} / {row.venue_oi_m != null && !row.venue_oi_missing ? fmtUsd(row.venue_oi_m * 1e6) : "—"}
+                          </td>
+                        )}
+                        {proMode && (
+                          <td className="num muted">
+                            {row.hl_funding_interval_h || row.venue_funding_interval_h
+                              ? `${row.hl_funding_interval_h ?? 1}${t("h", "ч")}/${row.venue_funding_interval_h ?? 1}${t("h", "ч")}`
+                              : "—"}
+                            {countdown ? ` · ${countdown}` : ""}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {simpleMarket && visibleSpreads.length < filteredSpreads.length && (
+            <button type="button" className="btn more-spreads" onClick={() => setSpreadLimit((n) => n + pageSize)}>
+              {t("Show more pairs", "Показать ещё пары")}
+            </button>
+          )}
+          {activeModalRow && (
+            <LiveArbSpreadModal
+              row={activeModalRow}
+              onClose={() => setSelectedRow(null)}
+              position={
+                selectedRowIndex >= 0 && visibleSpreads.length > 1
+                  ? { index: selectedRowIndex, total: visibleSpreads.length }
+                  : undefined
+              }
+              onPrev={
+                selectedRowIndex >= 0 && visibleSpreads.length > 1
+                  ? () => {
+                      const prevIdx = (selectedRowIndex - 1 + visibleSpreads.length) % visibleSpreads.length;
+                      setSelectedRow(visibleSpreads[prevIdx]);
+                    }
+                  : undefined
+              }
+              onNext={
+                selectedRowIndex >= 0 && visibleSpreads.length > 1
+                  ? () => {
+                      const nextIdx = (selectedRowIndex + 1) % visibleSpreads.length;
+                      setSelectedRow(visibleSpreads[nextIdx]);
+                    }
+                  : undefined
+              }
+            />
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

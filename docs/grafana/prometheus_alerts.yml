@@ -1,0 +1,472 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Prometheus alerting rules for Hyperliquid Quant DeFi
+# Drop into /etc/prometheus/alerts.yml (or /etc/prometheus/rules.d/hl_quant_defi.yml)
+# and reload Prometheus (`kill -HUP <pid>` or `POST /-/reload`).
+
+groups:
+  - name: hyperliquid-quant-defi-critical
+    interval: 60s
+    rules:
+      - alert: HLWorkerDown
+        expr: hl_worker_up == 0 or absent(hl_worker_up)
+        for: 3m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Hyperliquid Quant Worker is DOWN or metrics scrape is absent"
+          description: "hl_worker_up has been 0 or missing for >3m. Check hl-worker container and https://hl-quant.example.com/api/v1/metrics."
+
+      - alert: HLWorkerJobFailed
+        expr: hl_worker_job_failed == 1
+        for: 2m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Hyperliquid scheduler job failed: {{ $labels.worker_job }}"
+          description: "UTC worker job {{ $labels.worker_job }} is in failed state. Check Dokploy hl-worker logs and /api/v1/scheduler/status."
+
+      - alert: HLTestnetKillSwitchTriggered
+        expr: hl_testnet_last_cycle_ok == 0 and on() hl_worker_testnet_execution_enabled == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet ALO Executor tripped kill-switch or failed last cycle"
+          description: "hl_testnet_last_cycle_ok == 0 while Testnet execution is enabled. Inspect /api/v1/attribution and recent Testnet audit violations immediately."
+
+      - alert: HLTestnetLiquidationRisk
+        expr: >-
+          (hl_testnet_liq_warnings > 0 or hl_testnet_min_liq_distance_pct < 20)
+          and on() hl_worker_job_enabled{worker_job="testnet_attribution"} == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Testnet liquidation proximity warning"
+          description: "Liquidation warnings={{ $value }} or min liquidation distance dropped below 20% on live Testnet positions."
+
+      - alert: HLTestnetADLRisk
+        expr: hl_testnet_adl_warnings > 0 and on() hl_worker_job_enabled{worker_job="testnet_attribution"} == 1
+        for: 2m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Testnet high ADL rank warning"
+          description: "One or more open Testnet positions triggered high Auto-Deleveraging (ADL) risk thresholds."
+
+      - alert: HLBoundedNavGuardTriggered
+        expr: hl_desk_nav_guard_active > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Bounded NAV Sanity Guard circuit breaker active"
+          description: "Anomalous single-tick NAV jump currently active on a desk strategy ledger (corrupt quote/oracle). Entries & rebalances paused until confirming tick."
+
+      - alert: HLHIP3OracleDivergenceCritical
+        expr: hl_hip3_paper_pair_oracle_div_bps > 30
+        for: 2m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: HIP-3 builder oracle divergence > 30 bps on {{ $labels.symbol }}"
+          description: "Open HIP-3 pair {{ $labels.symbol }} ({{ $labels.short_dex }}/{{ $labels.long_dex }}) oracle divergence is {{ $value }} bps (approaching 35 bps emergency exit)."
+
+      - alert: HLSpotPerpDeltaOrMarginCritical
+        expr: abs(hl_spot_perp_net_delta_pct) > 2.0 or hl_spot_perp_min_perp_liq_distance_pct < 15
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: HyperCore Spot+Perp delta drift or short-perp margin risk"
+          description: "Spot+Perp net delta exceeded +-2.0% or short-perp liquidation buffer dropped below 15%."
+
+      - alert: HLAutopilotRiskLimitBreach
+        expr: hl_autopilot_directional_sleeve_pct > 11.0 or hl_autopilot_max_drift_pct > 6.0 or hl_autopilot_hlp_reserve_pct > 11.0
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Capital Autopilot risk cap or drift limit breached"
+          description: "Crisis-CTA directional sleeve exceeded 11% (hard cap 10%) or sleeve weight drift exceeded 6% (deadband 3%)."
+
+      - alert: HLStrategyDrawdownOrApiQuotaCritical
+        expr: >-
+          hl_strategy_current_dd_pct{category!="Benchmark"} > 5.0
+          or (hl_testnet_api_reqs_per_usd_vol > 0.85 and on() hl_worker_job_enabled{worker_job="testnet_attribution"} == 1)
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Strategy current drawdown > 5% or HyperCore API Quota > 0.85 req/$"
+          description: "A desk strategy is currently more than 5% below its share-price peak (hl_strategy_current_dd_pct; historical max DD is hl_strategy_max_dd_pct and does not alert) or API request rate is approaching HyperCore's 1 req/$1 volume ceiling."
+
+      - alert: HLTestnetDrawdownNearKillSwitch
+        expr: hl_testnet_drawdown_pct > 3.5 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Testnet equity {{ $value | humanize }}% below HWM (kill-switch at 5%)"
+          description: "15m risk probe shows live Testnet drawdown > 3.5%. Check hl_testnet_unrealized_pnl_oracle_usd vs mark and orphan positions in /api/v1/overview testnet_risk."
+
+      - alert: HLTestnetCapitalFloorNear
+        expr: hl_testnet_capital_floor_headroom_pct < 2.0 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Testnet {{ $value | humanize }} pp from the capital-floor kill-switch"
+          description: "Cumulative Testnet loss vs net deposited capital is within 2 pp of max_capital_loss_pct (default 10%). Unlike the HWM drawdown gate, the capital floor is never re-anchored: once it trips the executor flattens and stays halted until an operator raises --max-capital-loss-pct or adds capital."
+
+      - alert: HLDoctorCriticalChecks
+        expr: hl_doctor_critical_checks_total > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: {{ $value }} invariant check(s) failed in /api/v1/diagnostics/doctor"
+          description: "Automated self-audit Doctor detected CRITICAL invariant violation(s) (e.g. signal sign conflict, severe premature churn, or live delta drift). Inspect GET /api/v1/diagnostics/doctor."
+
+      - alert: HLLiveResidualDeltaCritical
+        expr: abs(hl_live_unhedged_residual_delta_pct) > 5.0
+        for: 3m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "CRITICAL: Live {{ $labels.account }} residual net delta is {{ $value | humanize }}% (> 5%)"
+          description: "Asymmetric ALO fill left live account net directional exposure above 5% for >3m. Inspect /api/v1/live/reconciliation-bridge and /api/v1/diagnostics/doctor."
+
+      - alert: HLAnomalyInvariantsFailedCritical
+        expr: hl_anomaly_invariants_failed_total{severity="critical"} > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "{{ $value }} CRITICAL quantitative system invariant(s) failed (INV-01..INV-12)"
+          description: "Inspect GET /api/v1/diagnostics/doctor invariants and GET /api/v1/overview active_anomalies immediately."
+
+  - name: hyperliquid-quant-defi-warning
+    interval: 60s
+    rules:
+      - alert: HLAutopilotWatchStale
+        expr: >-
+          (
+            hl_artifact_age_minutes{artifact="autopilot_watch"} >= 5
+            or hl_artifact_exists{artifact="autopilot_watch"} == 0
+          )
+          and hl_artifact_enabled{artifact="autopilot_watch"} == 1
+        for: 1m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Paper fund risk watch missing or at least five minutes old"
+          description: "Check the allocator, pending NAV guard and minute watch in the worker."
+
+      - alert: HLFundPortfolioTickFailing
+        expr: >-
+          (
+            hl_fund_portfolio_tick_ok == 0
+            or hl_fund_portfolio_last_tick_age_seconds > 10800
+          )
+          and on() hl_artifact_enabled{artifact="autopilot"} == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Fund virtual portfolio {{ $labels.portfolio_id }} failed its tick or has not ticked for 3h"
+          description: "Check portfolio_ticks_failed in the autopilot job log and hl_portfolios/last_run.json; the primary fund is not affected."
+
+      - alert: HLArtifactStale
+        expr: >-
+          (
+            hl_artifact_age_minutes{artifact!~"autopilot_watch|mm_calibration|settlement_study|onchain_events|testnet_.*"} > 360
+            or hl_artifact_exists{artifact!~"autopilot_watch|mm_calibration|settlement_study|onchain_events|testnet_.*"} == 0
+          )
+          and on(artifact) hl_artifact_enabled == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Telemetry artifact stale (> 6h) or missing: {{ $labels.artifact }}"
+          description: "Artifact {{ $labels.artifact }} is missing or has not refreshed for > 360 minutes."
+
+      - alert: HLDailyArtifactStale
+        expr: >-
+          hl_artifact_age_minutes{artifact=~"mm_calibration|settlement_study"} > 1620
+          or hl_artifact_exists{artifact=~"mm_calibration|settlement_study"} == 0
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Daily telemetry artifact stale (> 27h) or missing: {{ $labels.artifact }}"
+          description: "Daily artifact {{ $labels.artifact }} is missing or has not refreshed for > 1620 minutes (27h, cadence 24h)."
+
+      - alert: HLSettlementStudyDegraded
+        expr: hl_settlement_study_degraded == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Settlement study collection degraded (< 80% coins collected)"
+          description: "Latest :00 funding settlement study collected <80% of requested coins (likely HTTP 429); retained previous stats.parquet."
+
+      - alert: HLTestnetALOFillRateLow
+        expr: hl_testnet_alo_fill_rate_pct < 65 and on() hl_worker_job_enabled{worker_job="testnet_attribution"} == 1
+        for: 30m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet ALO post-only fill rate degraded (< 65%)"
+          description: "Real ALO fill rate dropped to {{ $value }}% (target >= 85%). Check BBO spread conditions."
+
+      - alert: HLTestnetDrawdownWarning
+        expr: hl_testnet_drawdown_pct > 2.0 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet equity {{ $value | humanize }}% below HWM (warning > 2%)"
+          description: "Live Testnet drawdown from the executor HWM exceeded 2% for 15m; kill-switch fires at 5% on the next 4h executor cycle."
+
+      - alert: HLTestnetOrphanPositions
+        expr: hl_testnet_unmanaged_orphan_positions > 0 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 30m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "{{ $value }} unmanaged Testnet orphan position(s) have no two-sided book"
+          description: "Non-dust orphan Testnet position(s) outside active target weights have no resting unwind order. See hl_testnet_live_position_orphan and hl_testnet_live_orphan_notional_usd."
+
+      - alert: HLTestnetMarkOracleDislocation
+        expr: hl_testnet_mark_oracle_pnl_gap_pct > 1.0 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 30m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet mark-vs-oracle uPnL gap is {{ $value | humanize }}% of equity"
+          description: "Thin Testnet books moved mark prices away from oracle; mark-based PnL and drawdown overstate (or understate) economic exposure."
+
+      - alert: HLTestnetCoinMarkOracleDislocation
+        expr: abs(hl_testnet_mark_oracle_max_dev_pct) > 15 and on() hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1
+        for: 30m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet per-coin mark-vs-oracle deviation is {{ $value | humanize }}% (> 15%)"
+          description: "At least one open Testnet perp position has |mark/oracle - 1| > 15% for 30m (illiquid Testnet book dislocation)."
+
+      - alert: HLTestnetRiskProbeStale
+        expr: >-
+          (hl_artifact_age_minutes{artifact="testnet_risk"} > 45 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1)
+          or (hl_artifact_exists{artifact="testnet_risk"} == 0 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_risk_probe"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet 15m risk probe stale (> 45 min) or snapshot missing"
+          description: "hl_testnet_risk/latest.json has not refreshed in > 45 min while enabled; live drawdown/orphan telemetry is blind. Check the testnet_risk_probe worker job."
+
+      - alert: HLTestnetAttributionStale
+        expr: >-
+          (hl_artifact_age_minutes{artifact="testnet_attribution"} > 300 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_attribution"} == 1)
+          or (hl_artifact_exists{artifact="testnet_attribution"} == 0 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_attribution"} == 1)
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet attribution stale (> 5h, cadence 4h) or artifact missing"
+          description: "hl_testnet_* attribution gauges (equity, PnL, per-coin) are frozen at the last successful 4h run while enabled. Check the testnet_attribution worker job."
+
+      - alert: HLTestnetExecutorStale
+        expr: >-
+          (hl_artifact_age_minutes{artifact="testnet_audit"} > 300 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_executor"} == 1)
+          or (hl_artifact_exists{artifact="testnet_audit"} == 0 and ignoring(artifact, worker_job) hl_worker_job_enabled{worker_job="testnet_executor"} == 1)
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet executor audit log stale (> 5h, cadence 4h) or missing"
+          description: "hl_testnet_audit.jsonl has not been appended for > 300 min while the testnet_executor job is enabled; the executor has silently stopped rebalancing. Check the testnet_executor worker job."
+
+      - alert: HLOnchainEventsStale
+        expr: >-
+          hl_artifact_age_minutes{artifact="onchain_events"} > 45
+          or hl_artifact_exists{artifact="onchain_events"} == 0
+        for: 10m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "On-chain event watcher stale (> 45 min, cadence 15m) or snapshot missing"
+          description: "hl_onchain_events/latest_snapshot.json has not refreshed for > 45 minutes; H2/H5/H6 on-chain alerts are blind. Check the onchain_events job."
+
+      - alert: HLPaybackFeeChurnHigh
+        expr: hl_payback_fee_to_carry_ratio{strategy!~"stat_arb_paper|mm_paper_queue"} > 1.2
+        for: 24h
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Strategy fee churn exceeds live carry (>1.2x) for 24h on {{ $labels.strategy }}"
+          description: "hl_payback_fee_to_carry_ratio for carry strategy {{ $labels.strategy }} has stayed above 1.2x for 24h; inspect rotation frequency and min-hold filters."
+
+      - alert: HLPaybackNegativeCarryVelocity
+        expr: hl_payback_net_carry_per_day_usd{strategy="autopilot"} < 0
+        for: 12h
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot net carry velocity is negative (< $0/day) for 12h"
+          description: "Autopilot daily carry minus management fee has been negative for >12h; verify HLP reserve sweep and active market-neutral sleeves."
+
+      - alert: HLAutopilotLowT0Liquidity
+        expr: hl_autopilot_liquidity_t0_pct > 0 and hl_autopilot_liquidity_t0_pct < 10
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot T+0 instant liquidity buffer dropped below 10%"
+          description: "hl_autopilot_liquidity_t0_pct is below 10%; verify Tier-0 lending reserve and undeployed cash buffers."
+
+      - alert: HLReconciliationDrift
+        expr: hl_reconciliation_ok == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Live exchange reconciliation detected position or equity drift"
+          description: "hl_reconciliation_ok == 0 (drift USD={{ $value }}); inspect hl_reconciliation/latest.json."
+
+      - alert: HLDoctorWarningChecks
+        expr: hl_doctor_warning_checks_total > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Doctor self-audit reported {{ $value }} warning check(s)"
+          description: "Inspect GET /api/v1/diagnostics/doctor to see which alpha, ROE, MM, or allocator invariant raised WARN."
+
+      - alert: HLCarryNegativeExcessROE
+        expr: hl_position_excess_roe_vs_tier0_pct < -0.5
+        for: 30m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Carry position {{ $labels.strategy }}/{{ $labels.coin }} ROE > 0.5 pp below Tier-0 ({{ $value | humanize }}%)"
+          description: "Open carry position earns > 0.5 pp less capital-adjusted ROE on total locked capital than the Tier-0 lending benchmark (aligned with Doctor INV-04)."
+
+      - alert: HLTradePrematureExitChurn
+        expr: hl_trade_premature_exits_24h_total >= 3
+        for: 10m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Premature exit churn on {{ $labels.strategy }}: {{ $value }} exits < 25% fee payback in 24h"
+          description: "Inspect GET /api/v1/trades?strategy={{ $labels.strategy }} exit_diagnostics for churn or noisy exit threshold."
+
+      - alert: HLMMHorizonCalibrationMismatch
+        expr: hl_mm_horizon_to_calib_ratio > 2.0 or hl_mm_active_quoting_ratio < 0.5
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "MM microstructure degradation: horizon mismatch (>2x) or >50% universe paused"
+          description: "Inspect GET /api/v1/mm/diagnostics for horizon_calibration_audit, venue_fee_viability, and paused coins."
+
+      - alert: HLAutopilotUnattributedPnLHigh
+        expr: >-
+          (hl_autopilot_unattributed_pnl_abs_usd > (hl_autopilot_unattributed_pnl_threshold_usd or vector(5.0)))
+          or (hl_autopilot_target_jump_turnover_24h_pct > 20.0 and hl_autopilot_max_sleeve_nav_move_24h_pct < 0.5)
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot unattributed PnL > INV-01 tolerance or 24h target-jump turnover > 20% on flat sleeve NAVs"
+          description: "Inspect GET /api/v1/autopilot/attribution for unattributed_pnl_breakdown_usd (Doctor INV-01 threshold 0.02*|gross_pnl|+$5) and drift_breakdown (target-jump turnover >20% with max sleeve NAV move <0.5%)."
+
+      - alert: HLGatePassRateAnomaly
+        expr: hl_gate_pass_rate_24h_pct == 0
+        for: 6h
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Strategy {{ $labels.strategy }} gate pass rate is 0% for 6h"
+          description: "All evaluated signals were blocked by entry gates. Inspect GET /api/v1/diagnostics/gates what_if_unlocks and rejected_counterfactual_24h."
+
+      - alert: HLWorkerJobPhaseLagViolated
+        expr: abs(hl_worker_job_phase_lag_seconds) > 120
+        for: 10m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Worker job {{ $labels.worker_job }} domain cron phase lag is {{ $value }}s (>120s)"
+          description: "Job ran outside its target market window (e.g. :00 settlement capture). Inspect GET /api/v1/scheduler/status domain_sla_status."
+
+      - alert: HLQuantPaperVsLiveShortfallHigh
+        expr: abs(hl_quant_paper_vs_live_shortfall_bps) > 15
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Paper vs Live implementation shortfall exceeded 15 bps ({{ $value | humanize }} bps)"
+          description: "abs(hl_quant_paper_vs_live_shortfall_bps) has exceeded 15 bps for 15m. Inspect GET /api/v1/live/reconciliation-bridge for adverse fills, universe mismatch, or partial ALO drift."
+
+      - alert: HLQuantSignalToAckLatencyHigh
+        expr: hl_quant_execution_signal_to_ack_ms{stat="p95"} > 500
+        for: 10m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Execution signal-to-ACK p95 latency exceeded 500 ms ({{ $value | humanize }} ms)"
+          description: "hl_quant_execution_signal_to_ack_ms{stat=\"p95\"} exceeded 500 ms for 10m. Inspect hl_order_ledger, hl_low_latency_runner, and exchange connectivity."
+
+      - alert: HLQuantAloRejectCancelRatioHigh
+        expr: hl_quant_alo_reject_cancel_ratio > 0.35
+        for: 15m
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "ALO post-only reject/cancel ratio exceeded 35% ({{ $value | humanizePercentage }})"
+          description: "hl_quant_alo_reject_cancel_ratio stayed above 0.35 for 15m. Inspect BBO crossing rate, stale quote timeouts, and ALO repricing cadence."

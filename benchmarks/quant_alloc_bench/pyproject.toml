@@ -1,0 +1,22 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quant-alloc-bench"
+version = "0.2.1"
+description = "QuantAllocBench v2.0: Sequential Multi-Strategy Capital Allocation under Risk & Cost Constraints (Kaggle Benchmarks SDK compatible)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "numpy>=1.26.0",
+  "pydantic>=2.7.0",
+  "scipy>=1.13.0",
+]
+
+[project.optional-dependencies]
+kaggle = [
+  "kaggle-benchmarks>=0.1.0",
+]

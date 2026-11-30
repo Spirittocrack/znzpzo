@@ -1,0 +1,21 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+.neira/
+/data/
+/data-v2-dev/
+/logs/
+/outputs/
+.env
+docs/reports/*/*
+!docs/reports/*/*.md
+!docs/reports/*/*.html
+frontend/node_modules/
+frontend/dist/
+
+/.agents/logs/runs/
+/.agents/temp/

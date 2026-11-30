@@ -1,0 +1,191 @@
+# Local full-stack Docker Compose for building and previewing on http://localhost:8080
+# Uses your local ./data directory (read-only for backend). Add `--profile worker` to run the scheduler locally.
+
+name: hyperliquid-quant-defi-local
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: backend
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+      HL_CORS_ORIGINS: ${HL_CORS_ORIGINS:-}
+      HL_METRICS_BEARER_TOKEN: ${HL_METRICS_BEARER_TOKEN:-}
+      HL_EXPOSE_ACCOUNT_ADDRESS: ${HL_EXPOSE_ACCOUNT_ADDRESS:-}
+      HL_ENABLE_API_DOCS: ${HL_ENABLE_API_DOCS:-}
+      HL_AUTH_SECRET: ${HL_AUTH_SECRET:-}
+      HL_ADMIN_WALLETS: ${HL_ADMIN_WALLETS:-}
+      HL_MAINNET_WATCH_ADDRESSES: ${HL_MAINNET_WATCH_ADDRESSES:-}
+      HL_LIVE_CACHE_TTL_S: ${HL_LIVE_CACHE_TTL_S:-4}
+      HL_REVOKED_API_TOKEN_JTIS: ${HL_REVOKED_API_TOKEN_JTIS:-}
+      HL_LIVE_FANOUT_RATE_LIMIT_PER_MIN: ${HL_LIVE_FANOUT_RATE_LIMIT_PER_MIN:-}
+    volumes:
+      - ./data:/app/data:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+      target: frontend
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:80"
+    restart: unless-stopped
+
+  worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: worker
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+      HL_WORKER_BOOTSTRAP_READONLY: ${HL_WORKER_BOOTSTRAP_READONLY:-true}
+      HL_WORKER_STARTUP_CATCHUP_MIN: ${HL_WORKER_STARTUP_CATCHUP_MIN:-20}
+      HL_TELEGRAM_ENABLED: ${HL_TELEGRAM_ENABLED:-false}
+      HL_ENABLE_TESTNET_EXECUTION: ${HL_ENABLE_TESTNET_EXECUTION:-false}
+    volumes:
+      - ./data:/app/data:rw
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Optional Architecture v2.2 3-plane process split (`--profile v2-planes`):
+  # isolates read-only WS MarketData, low-latency MM/execution, and heavy batch calibration/analytics.
+  market-data:
+    profiles: ["v2-planes"]
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: worker
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    command: ["python", "scripts/ops/run_hl_market_data_daemon.py", "--data-root", "/app/data/paper"]
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+    volumes:
+      - ./data:/app/data:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, time, sys; s=json.load(open('/app/data/paper/hl_market_data_bus/snapshot.json')); sys.exit(0 if (time.time()*1000 - int(s.get('ts_ms', 0))) < 60000 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  low-latency-runner:
+    profiles: ["v2-planes"]
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: worker
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    command: ["python", "scripts/ops/run_hl_low_latency_runner.py", "--data-root", "/app/data/paper", "--dry-run"]
+    depends_on:
+      - market-data
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+      HL_ENABLE_TESTNET_EXECUTION: ${HL_ENABLE_TESTNET_EXECUTION:-false}
+    volumes:
+      - ./data:/app/data:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, time, sys; s=json.load(open('/app/data/paper/hl_low_latency_runner/state.json')); sys.exit(0 if (time.time()*1000 - int(s.get('observed_at_ms', 0))) < 60000 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  worker-exec:
+    profiles: ["v2-planes"]
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: worker
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    command: ["python", "-m", "hl_quant.scheduler", "--plane", "execution"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+      HL_WORKER_PLANE: execution
+      HL_WORKER_BOOTSTRAP_READONLY: "false"
+      HL_WORKER_STARTUP_CATCHUP_MIN: ${HL_WORKER_STARTUP_CATCHUP_MIN:-10}
+      HL_TELEGRAM_ENABLED: ${HL_TELEGRAM_ENABLED:-false}
+      HL_ENABLE_TESTNET_EXECUTION: ${HL_ENABLE_TESTNET_EXECUTION:-false}
+    volumes:
+      - ./data:/app/data:rw
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  worker-batch:
+    profiles: ["v2-planes"]
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: worker
+      args:
+        BUILD_SHA: ${DEPLOY_SHA:-local}
+        BUILT_AT: ${BUILT_AT:-}
+    command: ["python", "-m", "hl_quant.scheduler", "--plane", "batch"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA:-local}
+      HL_WORKER_PLANE: batch
+      HL_WORKER_BOOTSTRAP_READONLY: ${HL_WORKER_BOOTSTRAP_READONLY:-true}
+      HL_WORKER_STARTUP_CATCHUP_MIN: ${HL_WORKER_STARTUP_CATCHUP_MIN:-20}
+      HL_TELEGRAM_ENABLED: ${HL_TELEGRAM_ENABLED:-false}
+      HL_ENABLE_TESTNET_EXECUTION: "false"
+    volumes:
+      - ./data:/app/data:rw
+    stop_grace_period: 30s
+    restart: unless-stopped

@@ -1,0 +1,195 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Production Dokploy stack for Hyperliquid Quant DeFi (frontend + backend + worker).
+# TLS terminates at Dokploy Traefik, which routes the configured domain to `frontend` port 80.
+# All secrets live exclusively in Dokploy Environment (never committed to git).
+
+name: hyperliquid-quant-defi
+
+services:
+  backend:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-konstantinrogozhkin}/hl-backend:sha-${DEPLOY_SHA:?set DEPLOY_SHA}
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA}
+      HL_CORS_ORIGINS: ${HL_CORS_ORIGINS:-}
+      HL_METRICS_BEARER_TOKEN: ${HL_METRICS_BEARER_TOKEN:-}
+      HL_REQUIRE_METRICS_AUTH: ${HL_REQUIRE_METRICS_AUTH:-false}
+      HL_EXPOSE_ACCOUNT_ADDRESS: ${HL_EXPOSE_ACCOUNT_ADDRESS:-}
+      HL_ENABLE_API_DOCS: ${HL_ENABLE_API_DOCS:-}
+      HL_AUTH_SECRET: ${HL_AUTH_SECRET:-}
+      HL_ADMIN_WALLETS: ${HL_ADMIN_WALLETS:-}
+      HL_MAINNET_WATCH_ADDRESSES: ${HL_MAINNET_WATCH_ADDRESSES:-}
+      HL_LIVE_CACHE_TTL_S: ${HL_LIVE_CACHE_TTL_S:-4}
+      HL_REVOKED_API_TOKEN_JTIS: ${HL_REVOKED_API_TOKEN_JTIS:-}
+      HL_LIVE_FANOUT_RATE_LIMIT_PER_MIN: ${HL_LIVE_FANOUT_RATE_LIMIT_PER_MIN:-}
+      HL_ORDER_LEDGER_MAX_MB: ${HL_ORDER_LEDGER_MAX_MB:-50}
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    volumes:
+      - hl-data:/app/data:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  frontend:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-konstantinrogozhkin}/hl-frontend:sha-${DEPLOY_SHA:?set DEPLOY_SHA}
+    depends_on:
+      backend:
+        condition: service_healthy
+    expose:
+      - "80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  worker:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-konstantinrogozhkin}/hl-worker:sha-${DEPLOY_SHA:?set DEPLOY_SHA}
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA}
+      HL_WORKER_BOOTSTRAP_READONLY: ${HL_WORKER_BOOTSTRAP_READONLY:-true}
+      HL_WORKER_STARTUP_CATCHUP_MIN: ${HL_WORKER_STARTUP_CATCHUP_MIN:-20}
+      HL_TELEGRAM_ENABLED: ${HL_TELEGRAM_ENABLED:-true}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_THREAD_ID: ${TELEGRAM_THREAD_ID:-}
+      TELEGRAM_SIGNAL_BOT_TOKEN: ${TELEGRAM_SIGNAL_BOT_TOKEN:-}
+      TELEGRAM_SIGNAL_CHAT_ID: ${TELEGRAM_SIGNAL_CHAT_ID:-}
+      TELEGRAM_SIGNAL_THREAD_ID: ${TELEGRAM_SIGNAL_THREAD_ID:-}
+      HL_TELEGRAM_HUMANIZE: ${HL_TELEGRAM_HUMANIZE:-true}
+      HL_TELEGRAM_AI_ENABLED: ${HL_TELEGRAM_AI_ENABLED:-true}
+      HL_TELEGRAM_AI_PROVIDER: ${HL_TELEGRAM_AI_PROVIDER:-}
+      HL_TELEGRAM_AI_MODEL: ${HL_TELEGRAM_AI_MODEL:-}
+      HL_TELEGRAM_AI_BASE_URL: ${HL_TELEGRAM_AI_BASE_URL:-}
+      HL_TELEGRAM_AI_TIMEOUT_S: ${HL_TELEGRAM_AI_TIMEOUT_S:-20}
+      HL_TELEGRAM_TABLE_MODE: ${HL_TELEGRAM_TABLE_MODE:-never}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      HL_AI_COUNCIL_ENABLED: ${HL_AI_COUNCIL_ENABLED:-false}
+      HL_AI_COUNCIL_GEMINI_API_KEY: ${HL_AI_COUNCIL_GEMINI_API_KEY:-}
+      HL_AI_COUNCIL_GEMINI_BACKEND: ${HL_AI_COUNCIL_GEMINI_BACKEND:-auto}
+      HL_AI_COUNCIL_GEMINI_CLI_MODEL: ${HL_AI_COUNCIL_GEMINI_CLI_MODEL:-}
+      HL_AI_COUNCIL_EVENT_DRIVEN: ${HL_AI_COUNCIL_EVENT_DRIVEN:-true}
+      HL_AI_COUNCIL_ANTHROPIC_API_KEY: ${HL_AI_COUNCIL_ANTHROPIC_API_KEY:-}
+      HL_AI_COUNCIL_OPENAI_API_KEY: ${HL_AI_COUNCIL_OPENAI_API_KEY:-}
+      HL_AI_COUNCIL_GEMINI_MODEL: ${HL_AI_COUNCIL_GEMINI_MODEL:-}
+      HL_AI_COUNCIL_CLAUDE_MODEL: ${HL_AI_COUNCIL_CLAUDE_MODEL:-}
+      HL_AI_COUNCIL_GPT_MODEL: ${HL_AI_COUNCIL_GPT_MODEL:-}
+      # Least privilege: execution stays OFF unless explicitly enabled in Dokploy env.
+      HL_ENABLE_TESTNET_EXECUTION: ${HL_ENABLE_TESTNET_EXECUTION:-false}
+      HL_TESTNET_PRIVATE_KEY: ${HL_TESTNET_PRIVATE_KEY:-}
+      HL_TESTNET_ACCOUNT_ADDRESS: ${HL_TESTNET_ACCOUNT_ADDRESS:-}
+      HL_TESTNET_SIGNAL_SOURCE: ${HL_TESTNET_SIGNAL_SOURCE:-xs_funding_shock+xs_funding_vr+micro_alpha}
+      HL_TESTNET_MAX_CHILD_USD: ${HL_TESTNET_MAX_CHILD_USD:-250}
+      HL_TESTNET_MAX_ALT_WEIGHT: ${HL_TESTNET_MAX_ALT_WEIGHT:-0.08}
+      HL_TESTNET_MAX_CAPITAL_LOSS_PCT: ${HL_TESTNET_MAX_CAPITAL_LOSS_PCT:-}
+      # Live Testnet MM (job mm_testnet_live) quotes only on its own account: a dedicated wallet
+      # (address + its key) or a sub-account of the master above (address only; the master key signs
+      # with vaultAddress). Without either the job stays disabled.
+      HL_MM_TESTNET_ACCOUNT_ADDRESS: ${HL_MM_TESTNET_ACCOUNT_ADDRESS:-}
+      HL_MM_TESTNET_PRIVATE_KEY: ${HL_MM_TESTNET_PRIVATE_KEY:-}
+      HL_MM_TESTNET_SUBACCOUNT: ${HL_MM_TESTNET_SUBACCOUNT:-}
+      HL_TESTNET_SUBACCOUNTS_JSON: ${HL_TESTNET_SUBACCOUNTS_JSON:-}
+      HL_MM_TESTNET_LIVE: ${HL_MM_TESTNET_LIVE:-true}
+      HL_MM_TESTNET_COINS: ${HL_MM_TESTNET_COINS:-BTC,ETH}
+      HL_MM_TESTNET_SESSION_SEC: ${HL_MM_TESTNET_SESSION_SEC:-600}
+      HL_MM_TESTNET_MIN_BOOK_SPREAD_BPS: ${HL_MM_TESTNET_MIN_BOOK_SPREAD_BPS:-0}
+      HL_MM_TESTNET_MAX_DD_PCT: ${HL_MM_TESTNET_MAX_DD_PCT:-5}
+      HL_AUTOPILOT_ENFORCE_READINESS_CAPS: ${HL_AUTOPILOT_ENFORCE_READINESS_CAPS:-true}
+      # Autopilot ticks hourly (":40"); turnover stays bounded by its time-based cooldowns
+      # (min rebalance interval, reserve->alpha cooldown) and drift deadbands, not by the tick cadence.
+      HL_AUTOPILOT_HOURLY: ${HL_AUTOPILOT_HOURLY:-true}
+      # Paper-book stops checked against live prices between hourly ticks (exit-only tick on a breach).
+      HL_LIVE_STOP_WATCH: ${HL_LIVE_STOP_WATCH:-true}
+      # Coins owned by the MM on the shared Testnet address (executor leaves their orders/inventory alone).
+      HL_MM_COINS: ${HL_MM_COINS:-}
+      HL_PAPER_MAX_COINS: ${HL_PAPER_MAX_COINS:-35}
+      HL_SNAPSHOT_COINS: ${HL_SNAPSHOT_COINS:-BTC,ETH,SOL,HYPE,DOGE,XRP,SUI,ENA,WIF,kPEPE,AVAX,LINK,TAO}
+      HL_LIQ_TOP_WHALES: ${HL_LIQ_TOP_WHALES:-60}
+      HL_LIQ_TOP_FUNDING_COINS: ${HL_LIQ_TOP_FUNDING_COINS:-8}
+      HL_MM_CALIBRATION_COINS: ${HL_MM_CALIBRATION_COINS:-AUTO}
+      HL_MM_CALIBRATION_SEC: ${HL_MM_CALIBRATION_SEC:-300}
+      HL_SETTLEMENT_INTERVAL: ${HL_SETTLEMENT_INTERVAL:-15m}
+      HL_SETTLEMENT_MAX_COINS: ${HL_SETTLEMENT_MAX_COINS:-35}
+      HL_STAT_ARB_MAX_LOSS_VOL_MULT: "${HL_STAT_ARB_MAX_LOSS_VOL_MULT:-1.8}"
+      HL_SPOT_PERP_ALLOW_BASELINE_CARRY: ${HL_SPOT_PERP_ALLOW_BASELINE_CARRY:-true}
+      HL_SPOT_PERP_HLP_RESERVE_SHARE: "${HL_SPOT_PERP_HLP_RESERVE_SHARE:-0.0}"
+      HL_SPOT_PERP_MAX_HLP_RESERVE_SHARE: "${HL_SPOT_PERP_MAX_HLP_RESERVE_SHARE:-0.05}"
+      HL_SPOT_PERP_IDLE_SWEEP_MAX_HLP_SHARE: "${HL_SPOT_PERP_IDLE_SWEEP_MAX_HLP_SHARE:-0.0}"
+      HL_ENABLE_SOFT_PERSISTENCE_ENTRY: ${HL_ENABLE_SOFT_PERSISTENCE_ENTRY:-true}
+      HL_MICRO_ALPHA_ADAPTIVE_L2_CLIP: ${HL_MICRO_ALPHA_ADAPTIVE_L2_CLIP:-true}
+      HL_USE_XS_META_COMBINER: ${HL_USE_XS_META_COMBINER:-true}
+      HL_XS_META_INCLUDE_PROMOTED_POOL: ${HL_XS_META_INCLUDE_PROMOTED_POOL:-true}
+      UW_API_KEY: ${UW_API_KEY:-}
+      DEFILLAMA_API_KEY: ${DEFILLAMA_API_KEY:-}
+      HL_UW_FEED_ENABLED: ${HL_UW_FEED_ENABLED:-true}
+      HL_UW_MAX_TICKERS: ${HL_UW_MAX_TICKERS:-40}
+      HL_ENABLE_CROWDCENT_DAILY: ${HL_ENABLE_CROWDCENT_DAILY:-false}
+      CROWDCENT_API_KEY: ${CROWDCENT_API_KEY:-}
+      HL_CROWDCENT_SLOT: ${HL_CROWDCENT_SLOT:-1}
+      HL_ORDER_LEDGER_MAX_MB: ${HL_ORDER_LEDGER_MAX_MB:-50}
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    volumes:
+      - hl-data:/app/data:rw
+      - hl-gemini-auth:/home/appuser/.gemini:rw
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Read-only public WebSocket prices (no keys, no orders) for the coins in the paper books' open
+  # positions. Writes an isolated store (paper/hl_live_marks) that only the live overlay of
+  # /api/v1/portfolios and the worker's live stop watch read; no trading job reads it.
+  market-data:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-konstantinrogozhkin}/hl-worker:sha-${DEPLOY_SHA:?set DEPLOY_SHA}
+    command:
+      - python
+      - scripts/ops/run_hl_market_data_daemon.py
+      - --data-root
+      - /app/data/paper
+      - --snapshot-dir
+      - /app/data/paper/hl_live_marks
+    environment:
+      HL_DATA_DIR: /app/data
+      HL_DATA_ROOT: /app/data/paper
+      HL_BUILD_SHA: ${DEPLOY_SHA}
+      HL_MARKET_DATA_POSITION_COINS: ${HL_MARKET_DATA_POSITION_COINS:-true}
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    volumes:
+      - hl-data:/app/data:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, time, sys; s=json.load(open('/app/data/paper/hl_live_marks/snapshot.json')); sys.exit(0 if (time.time()*1000 - int(s.get('ts_ms', 0))) < 60000 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 15s
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+volumes:
+  hl-data:
+  hl-gemini-auth:

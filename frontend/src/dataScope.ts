@@ -1,0 +1,69 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import type { WorkspaceId } from "./types";
+
+/**
+ * Which slice of `/api/v1/overview` and whether `/api/v1/analytics` a workspace needs.
+ *
+ * The full overview carries every scanner / paper-sleeve state for all workspaces; the Home screen and the
+ * always-visible shell (header pills, circuit-breaker banner, notification center, ⌘K palette) read only the
+ * top-level keys below, so Home asks the backend for that subset via `?include=`. The backend always adds
+ * `build_info`, `system_health_flags` and (for `anomalies`) `active_anomalies`; unknown keys are ignored.
+ *
+ * Keep this list in sync when Home / LivePnlBoard / NotificationCenter / CommandPalette / the App shell start
+ * reading a new top-level overview field (`dataScope.test.ts` scans those files and fails on drift).
+ */
+export const HOME_OVERVIEW_INCLUDE = [
+  "generated_at_utc",
+  "worker_status",
+  "circuit_breaker",
+  "reconciliation",
+  "onchain_events",
+  "autopilot",
+  "autopilot_watch",
+  "autopilot_equity_curve",
+  "payback",
+  "frontier_history",
+  "cross_dex_all",
+  "boros",
+] as const;
+
+export const PIPELINE_OVERVIEW_INCLUDE = [
+  "generated_at_utc",
+  "worker_status",
+  "circuit_breaker",
+  "reconciliation",
+  "onchain_events",
+  "payback",
+  "promoted_alpha_pool_summary",
+  "promoted_alpha_pool_paper",
+  "forward_paper_summary",
+  "uw_feed_summary",
+] as const;
+
+export type OverviewScope = "home" | "pipeline" | "full";
+
+export function overviewScopeFor(workspace: WorkspaceId): OverviewScope {
+  if (workspace === "home" || workspace === "pipeline") return workspace;
+  // Portfolio compare and AI Arena load `/api/v1/portfolios`; the overview only feeds the shell.
+  if (workspace === "portfolios" || workspace === "ai_arena" || workspace === "wiki") return "home";
+  return "full";
+}
+
+export function overviewUrl(scope: OverviewScope): string {
+  if (scope === "full") return "/api/v1/overview";
+  const fields = scope === "home" ? HOME_OVERVIEW_INCLUDE : PIPELINE_OVERVIEW_INCLUDE;
+  return `/api/v1/overview?include=${fields.join(",")}`;
+}
+
+/** Workspaces that render `/api/v1/analytics` data (curves, leaderboard, risk). Others never fetch it. */
+const ANALYTICS_WORKSPACES: ReadonlySet<WorkspaceId> = new Set<WorkspaceId>([
+  "home",
+  "portfolio",
+  "strategies",
+  "analytics",
+  "lab",
+]);
+
+export function workspaceNeedsAnalytics(workspace: WorkspaceId): boolean {
+  return ANALYTICS_WORKSPACES.has(workspace);
+}

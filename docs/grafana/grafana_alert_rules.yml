@@ -1,0 +1,891 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Grafana Unified Alerting provisioning file (drop into /etc/grafana/provisioning/alerting/)
+# Replace datasourceUid with your Prometheus UID if different from `prometheus`.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: hl-quant-critical
+    folder: Hyperliquid Quant DeFi
+    interval: 1m
+    rules:
+      - uid: hl-crit-worker-down
+        title: "CRITICAL: HL Worker Down / Scrape Missing"
+        condition: C
+        for: 3m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Hyperliquid Quant Worker heartbeat stale (>300s) or /api/v1/metrics scrape missing"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_worker_up", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [1] } }], refId: C }
+
+      - uid: hl-crit-job-failed
+        title: "CRITICAL: HL Scheduler Job Failed"
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "One or more Hyperliquid UTC worker jobs failed"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "sum(hl_worker_job_failed)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-testnet-killswitch
+        title: "CRITICAL: Testnet ALO Kill-Switch Triggered"
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Live Testnet ALO executor tripped kill-switch (hl_testnet_last_cycle_ok == 0)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_testnet_last_cycle_ok and on() hl_worker_testnet_execution_enabled == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [1] } }], refId: C }
+
+      - uid: hl-crit-liq-risk
+        title: "CRITICAL: Testnet Liquidation Warning"
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Active liquidation warning or min liquidation distance < 20%"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "((max(hl_testnet_liq_warnings) or vector(0)) + (max(hl_testnet_min_liq_distance_pct < bool 20) or vector(0))) * on() (max(hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == bool 1) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-adl-risk
+        title: "CRITICAL: Testnet High ADL Rank Warning"
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "One or more open Testnet positions triggered high Auto-Deleveraging (ADL) risk thresholds"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_testnet_adl_warnings) and on() hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-nav-guard
+        title: "CRITICAL: Bounded NAV Sanity Guard Active"
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Bounded NAV Sanity Guard currently active on a desk strategy ledger"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_desk_nav_guard_active", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-hip3-oracle-div
+        title: "CRITICAL: HIP-3 Oracle Divergence > 30 bps"
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Open HIP-3 cross-builder pair oracle divergence exceeded 30 bps"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_hip3_paper_pair_oracle_div_bps)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [30] } }], refId: C }
+
+      - uid: hl-crit-spot-perp-risk
+        title: "CRITICAL: Spot+Perp Delta Drift (>2%) or Margin (<15%)"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "HyperCore Spot+Perp net delta drifted beyond +-2% or perp liquidation buffer < 15%"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(abs(hl_spot_perp_net_delta_pct) > bool 2.0) or on() vector(0)) + (max(hl_spot_perp_min_perp_liq_distance_pct < bool 15) or on() vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-autopilot-breach
+        title: "CRITICAL: Autopilot CTA/HLP Cap (>11%) or Drift (>6%) Breach"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Capital Autopilot breached directional CTA cap (>11%), HLP reserve cap (>11%), or deadband weight drift limit (>6%)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_autopilot_directional_sleeve_pct > bool 11.0) or on() vector(0)) + (max(hl_autopilot_max_drift_pct > bool 6.0) or on() vector(0)) + (max(hl_autopilot_hlp_reserve_pct > bool 11.0) or on() vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-dd-or-quota
+        title: "CRITICAL: Strategy Current DD > 5% or API Quota > 0.85 req/$"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Non-benchmark strategy is currently > 5% below its share-price peak or API rate limit > 0.85 req/$1"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_strategy_current_dd_pct{category!=\"Benchmark\"}) > bool 5.0 or on() vector(0)) + ((max(hl_testnet_api_reqs_per_usd_vol > bool 0.85) or on() vector(0)) * on() (max(hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == bool 1) or on() vector(0)))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-testnet-drawdown
+        title: "CRITICAL: Testnet Drawdown > 3.5% from HWM"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Live Testnet equity is more than 3.5% below the executor HWM (kill-switch at 5%)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_testnet_drawdown_pct) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [3.5] } }], refId: C }
+
+      - uid: hl-crit-testnet-capital-floor
+        title: "CRITICAL: Testnet < 2 pp from Capital-Floor Kill-Switch"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Cumulative Testnet loss vs net deposits is within 2 pp of the never-re-anchored capital floor (default 10%)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "min(hl_testnet_capital_floor_headroom_pct) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [2.0] } }], refId: C }
+
+      - uid: hl-crit-doctor-invariants
+        title: "CRITICAL: Doctor Invariant Violation (> 0 CRIT)"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Automated Doctor self-audit detected CRITICAL invariant check(s); inspect /api/v1/diagnostics/doctor"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_doctor_critical_checks_total", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-crit-live-residual-delta
+        title: "CRITICAL: Live ALO Residual Net Delta > 5%"
+        condition: C
+        for: 3m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Asymmetric ALO fill left live account net delta above 5% for >3m; inspect /api/v1/live/reconciliation-bridge"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(abs(hl_live_unhedged_residual_delta_pct))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [5.0] } }], refId: C }
+
+      - uid: hl-crit-anomaly-invariants-failed
+        title: "CRITICAL: Quantitative System Invariant(s) Failed (INV-01..INV-12)"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: critical
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "One or more critical quantitative invariants failed; inspect /api/v1/diagnostics/doctor and /api/v1/overview"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: 'hl_anomaly_invariants_failed_total{severity="critical"}', instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+  - orgId: 1
+    name: hl-quant-warning
+    folder: Hyperliquid Quant DeFi
+    interval: 1m
+    rules:
+      - uid: hl-warn-autopilot-watch-stale
+        title: "Paper Fund Risk Watch Stale or Missing"
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Paper fund risk watch missing or at least five minutes old"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                (max((hl_artifact_age_minutes{artifact="autopilot_watch"} >= bool 5)
+                  and hl_artifact_enabled{artifact="autopilot_watch"} == 1) or vector(0))
+                +
+                (max((hl_artifact_exists{artifact="autopilot_watch"} == bool 0)
+                  and hl_artifact_enabled{artifact="autopilot_watch"} == 1) or vector(0))
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-fund-portfolio-tick
+        title: "Fund Virtual Portfolio Tick Failing or Stale"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "A virtual portfolio of the fund failed its tick or has not ticked for 3h"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: >-
+                (max((hl_fund_portfolio_tick_ok == bool 0)
+                  and on() hl_artifact_enabled{artifact="autopilot"} == 1) or vector(0))
+                +
+                (max((hl_fund_portfolio_last_tick_age_seconds > bool 10800)
+                  and on() hl_artifact_enabled{artifact="autopilot"} == 1) or vector(0))
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-artifact-stale
+        title: "WARNING: Telemetry Artifact Stale (> 6h) or Missing"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Core 4h/15m telemetry artifact missing or has not refreshed for > 360 minutes"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max((hl_artifact_age_minutes{artifact!~\"autopilot_watch|mm_calibration|settlement_study|onchain_events|testnet_.*\"} > bool 360) and on(artifact) hl_artifact_enabled == 1) or vector(0)) + (max((hl_artifact_exists{artifact!~\"autopilot_watch|mm_calibration|settlement_study|onchain_events|testnet_.*\"} == bool 0) and on(artifact) hl_artifact_enabled == 1) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-daily-artifact-stale
+        title: "WARNING: Daily Calibration / Settlement Study Artifact Stale (> 27h)"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Daily artifact (mm_calibration or settlement_study) missing or older than 1620 minutes (27h)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_artifact_age_minutes{artifact=~\"mm_calibration|settlement_study\"} > bool 1620) or vector(0)) + (max(hl_artifact_exists{artifact=~\"mm_calibration|settlement_study\"} == bool 0) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-settlement-degraded
+        title: "WARNING: Settlement Study Collection Degraded (< 80%)"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Latest :00 funding settlement study collected < 80% of requested coins"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_settlement_study_degraded)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-alo-fill-low
+        title: "WARNING: Testnet ALO Fill Rate Low (< 65%)"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Real ALO post-only fill rate dropped below 65% (target >= 85%)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "min(hl_testnet_alo_fill_rate_pct) and on() hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [65] } }], refId: C }
+
+      - uid: hl-warn-testnet-drawdown
+        title: "WARNING: Testnet Drawdown > 2% from HWM"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Live Testnet equity is more than 2% below the executor HWM"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_testnet_drawdown_pct) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [2.0] } }], refId: C }
+
+      - uid: hl-warn-testnet-orphans
+        title: "WARNING: Testnet Orphan Positions (no two-sided book)"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Unmanaged non-dust Testnet orphan positions outside active target weights with no resting unwind order"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_testnet_unmanaged_orphan_positions) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-testnet-mark-oracle
+        title: "WARNING: Testnet Mark-vs-Oracle uPnL Gap > 1% of Equity"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Thin Testnet books pushed mark prices away from oracle; mark-based PnL misstates exposure"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_testnet_mark_oracle_pnl_gap_pct) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [1.0] } }], refId: C }
+
+      - uid: hl-warn-coin-mark-oracle
+        title: "WARNING: Testnet Per-Coin Mark-vs-Oracle Deviation > 15%"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "At least one open Testnet perp position has |mark/oracle - 1| > 15% for 30m"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(abs(hl_testnet_mark_oracle_max_dev_pct)) and on() hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == 1", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [15.0] } }], refId: C }
+
+      - uid: hl-warn-testnet-risk-stale
+        title: "WARNING: Testnet Risk Probe Stale (> 45 min)"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "hl_testnet_risk/latest.json missing or not refreshed for > 45 min while the probe job is enabled; live drawdown/orphan telemetry is blind"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max((hl_artifact_age_minutes{artifact=\"testnet_risk\"} > bool 45) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == bool 1)) or vector(0)) + (max((hl_artifact_exists{artifact=\"testnet_risk\"} == bool 0) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_risk_probe\"} == bool 1)) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-testnet-attr-stale
+        title: "WARNING: Testnet Attribution Stale (> 5h)"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Testnet attribution artifact missing or older than 5h while the job is enabled; hl_testnet_* gauges are frozen"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max((hl_artifact_age_minutes{artifact=\"testnet_attribution\"} > bool 300) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == bool 1)) or vector(0)) + (max((hl_artifact_exists{artifact=\"testnet_attribution\"} == bool 0) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_attribution\"} == bool 1)) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-testnet-executor-stale
+        title: "WARNING: Testnet Executor Audit Log Stale (> 5h)"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "hl_testnet_audit.jsonl missing or not appended for > 300 min while the testnet_executor job is enabled; the executor has silently stopped"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max((hl_artifact_age_minutes{artifact=\"testnet_audit\"} > bool 300) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_executor\"} == bool 1)) or vector(0)) + (max((hl_artifact_exists{artifact=\"testnet_audit\"} == bool 0) * ignoring(artifact, worker_job) (hl_worker_job_enabled{worker_job=\"testnet_executor\"} == bool 1)) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-onchain-events-stale
+        title: "WARNING: On-Chain Event Watcher Stale (> 45 min)"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "hl_onchain_events/latest_snapshot.json missing or not refreshed for > 45 min (cadence 15m); on-chain alerts are blind"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_artifact_age_minutes{artifact=\"onchain_events\"} > bool 45) or vector(0)) + (max(hl_artifact_exists{artifact=\"onchain_events\"} == bool 0) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-payback-fee-churn
+        title: "WARNING: Payback Fee Churn > 1.2x Carry (24h)"
+        condition: C
+        for: 24h
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Carry strategy fee churn ratio exceeded 1.2x live carry for 24h; review rotation frequency and min-hold guards"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: 'max(hl_payback_fee_to_carry_ratio{strategy!~"stat_arb_paper|mm_paper_queue"})', instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [1.2] } }], refId: C }
+
+      - uid: hl-warn-payback-neg-carry
+        title: "WARNING: Autopilot Net Carry Velocity Negative (12h)"
+        condition: C
+        for: 12h
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot net daily carry velocity has been below $0/day for 12h"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_payback_net_carry_per_day_usd{strategy=\"autopilot\"}", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-autopilot-low-t0-liquidity
+        title: "WARNING: Autopilot T+0 Liquidity Buffer < 10%"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot T+0 instant liquidity buffer dropped below 10%"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_autopilot_liquidity_t0_pct > 0", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [10] } }], refId: C }
+
+      - uid: hl-warn-reconciliation-drift
+        title: "WARNING: Exchange Reconciliation Drift Detected"
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Live exchange reconciliation detected position or equity drift"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_reconciliation_ok", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [1] } }], refId: C }
+
+      - uid: hl-warn-doctor-checks
+        title: "WARNING: Doctor Self-Audit Warnings (> 0)"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Doctor self-audit detected WARN invariant check(s); inspect /api/v1/diagnostics/doctor"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_doctor_warning_checks_total", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-carry-neg-excess-roe
+        title: "WARNING: Carry Position Excess ROE < -0.5% vs Tier-0"
+        condition: C
+        for: 30m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "At least one open carry position earns >0.5 pp less capital-adjusted ROE than Tier-0 Lending benchmark (Doctor INV-04)"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "min(hl_position_excess_roe_vs_tier0_pct)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lt, params: [-0.5] } }], refId: C }
+
+      - uid: hl-warn-premature-exit-churn
+        title: "WARNING: Premature Exit Churn (>= 3 exits/24h < 25% payback)"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Strategy closed >= 3 trades in 24h before 25% of fee-payback horizon without stop-loss; inspect /api/v1/trades"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(hl_trade_premature_exits_24h_total)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gte, params: [3] } }], refId: C }
+
+      - uid: hl-warn-mm-horizon-or-starvation
+        title: "WARNING: MM Horizon Mismatch (> 2x) or Universe Starvation (< 50%)"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "MM quote lifetime exceeds 2x toxicity calibration window or >50% of MM coins are paused; inspect /api/v1/mm/diagnostics"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_mm_horizon_to_calib_ratio > bool 2.0) or vector(0)) + (max(hl_mm_active_quoting_ratio < bool 0.5) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-autopilot-unattr-or-churn
+        title: "WARNING: Autopilot Unattributed PnL > Tolerance or Target-Jump Churn > 20%"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Autopilot unattributed PnL exceeded Doctor INV-01 tolerance or 24h target-jump turnover > 20% while max sleeve NAV move < 0.5%; inspect /api/v1/autopilot/attribution"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "(max(hl_autopilot_unattributed_pnl_abs_usd > bool (hl_autopilot_unattributed_pnl_threshold_usd or vector(5.0))) or vector(0)) + (max((hl_autopilot_target_jump_turnover_24h_pct > bool 20.0) * (hl_autopilot_max_sleeve_nav_move_24h_pct < bool 0.5)) or vector(0))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0] } }], refId: C }
+
+      - uid: hl-warn-gate-pass-rate-zero
+        title: "WARNING: Strategy Gate Pass Rate Stuck at 0% (6h)"
+        condition: C
+        for: 6h
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "At least one strategy has 0% entry gate pass rate for 6h; inspect /api/v1/diagnostics/gates"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "min(hl_gate_pass_rate_24h_pct)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: lte, params: [0] } }], refId: C }
+
+      - uid: hl-warn-worker-phase-lag
+        title: "WARNING: Worker Job Domain Cron Phase Lag > 120s"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "A scheduled worker job ran >120s outside its target market cron window; inspect /api/v1/scheduler/status"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "max(abs(hl_worker_job_phase_lag_seconds))", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [120] } }], refId: C }
+
+      - uid: hl-warn-paper-vs-live-shortfall
+        title: "WARNING: Paper vs Live Implementation Shortfall > 15 bps"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Paper-vs-Live implementation shortfall exceeded 15 bps; inspect /api/v1/live/reconciliation-bridge"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "abs(hl_quant_paper_vs_live_shortfall_bps)", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [15] } }], refId: C }
+
+      - uid: hl-warn-signal-to-ack-latency
+        title: "WARNING: Execution Signal-to-ACK Latency p95 > 500 ms"
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Execution signal-to-ACK p95 latency exceeded 500 ms; inspect order ledger and low-latency runner telemetry"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: 'hl_quant_execution_signal_to_ack_ms{stat="p95"}', instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [500] } }], refId: C }
+
+      - uid: hl-warn-alo-reject-cancel-ratio
+        title: "WARNING: ALO Reject/Cancel Ratio > 35%"
+        condition: C
+        for: 15m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          service: hyperliquid-quant-defi
+        annotations:
+          summary: "Post-only ALO reject/cancel ratio exceeded 0.35; inspect order crossing and stale cancel telemetry"
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { expr: "hl_quant_alo_reject_cancel_ratio", instant: true, refId: A }
+          - refId: C
+            datasourceUid: __expr__
+            model: { type: threshold, expression: A, conditions: [{ evaluator: { type: gt, params: [0.35] } }], refId: C }

@@ -1,0 +1,105 @@
+"""Promotion Gate: is a virtual portfolio's live track good enough to replace the live fund's policy?
+
+Pure functions: tick ledgers (DataFrames) in, a dict out; no file is read here. Read only. Nothing here switches the fund: ``ready`` only says the evidence for a one-line change of
+``config/portfolios/autopilot.yaml`` exists. The fund owner still makes that change in a reviewed PR.
+
+Both tick ledgers (``hl_autopilot/ticks.parquet`` and ``hl_portfolios/<id>/ticks.parquet``) are reduced to
+the daily excess return over Tier-0 on completed UTC days, the way the forward trial counts them: a day runs
+from the last tick of the previous UTC day to the last tick of the day, the day of the latest tick is still
+open, and a day with a gap of more than 6 hours between ticks is not covered. On the days both portfolios
+cover, the daily delta (candidate minus live fund) is valued on the live fund's NAV at the day's open and
+scored with the forward trial's own rule (``excess.score_excess``, shared with the trial cohort):
+
+* at least 30 aligned days;
+* the stationary-bootstrap 95% CI of the mean daily delta lies above 0;
+* the summed delta stays above 0 without the candidate's best day;
+* the candidate's drawdown over the window is at most 0.5%;
+* the summed delta stays above 0 with the candidate's fund-level costs (rebalance costs, fees, CTA turnover)
+  charged a second time (the 2x cost stress). Child-book costs are already inside both portfolios' returns.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+
+from hl_quant.autopilot.portfolios.excess import (
+    LEDGER_COLUMNS,
+    MAX_DRAWDOWN_PCT,
+    MIN_DAYS,
+    daily_excess,
+    day_iso,
+    max_drawdown_pct,
+    paired_delta_usd,
+    score_excess,
+    virtual_excess_pct,
+)
+from hl_quant.autopilot.portfolios.spec import PRIMARY_ID
+
+
+def promotion_gate(
+    candidate_ticks: pd.DataFrame | None, primary_ticks: pd.DataFrame | None, *, has_limits: bool = True
+) -> dict[str, Any]:
+    """Score a virtual portfolio's track against the live fund's on their aligned days. Read only.
+
+    ``has_limits=False`` marks a portfolio without risk limits (the forward trial's unconstrained control, profile
+    A): it is scored like any other but never ``ready``, since the live fund's file must list every limit.
+    """
+    candidate = daily_excess(candidate_ticks)
+    primary = daily_excess(primary_ticks)
+    aligned = [
+        day
+        for day in sorted(candidate.keys() & primary.keys())
+        if candidate[day]["covered"] and primary[day]["covered"]
+    ]
+    delta = paired_delta_usd(candidate, primary, aligned)
+    extra_costs = sum(candidate[d]["cost"] * primary[d]["open_usd"] for d in aligned)
+    total = float(sum(delta))
+    stressed = total - extra_costs
+    drawdown = (
+        max_drawdown_pct(candidate_ticks, candidate[aligned[0]]["open_ms"], candidate[aligned[-1]]["close_ms"])
+        if aligned
+        else 0.0
+    )
+    stats = score_excess(delta, max_drawdown_pct=drawdown, stressed_excess=stressed)
+    ci = stats.get("mean_daily_excess_ci95_usd")
+    without_best = stats.get("excess_without_best_day_usd")
+    blockers: list[str] = []
+    if len(delta) < MIN_DAYS:
+        blockers.append("collecting")
+    else:
+        if not ci or ci[0] <= 0:
+            blockers.append("ci_not_above_zero")
+        if without_best is None or without_best <= 0:
+            blockers.append("depends_on_best_day")
+        if drawdown > MAX_DRAWDOWN_PCT:
+            blockers.append("drawdown")
+        if stressed <= 0:
+            blockers.append("fails_double_costs")
+    if not has_limits:
+        blockers.append("no_risk_limits")
+    ready = bool(stats.get("evidence_sufficient", False)) and has_limits
+    return {
+        "baseline": PRIMARY_ID,
+        "days": len(delta),
+        "min_days": MIN_DAYS,
+        "first_day": day_iso(aligned[0]) if aligned else None,
+        "last_day": day_iso(aligned[-1]) if aligned else None,
+        "delta_excess_usd": round(total, 2),
+        "mean_daily_delta_usd": round(total / len(delta), 4) if delta else None,
+        "ci95_usd": [round(float(v), 4) for v in ci] if ci else None,
+        "delta_without_best_day_usd": None if without_best is None else round(float(without_best), 2),
+        "stressed_delta_usd": round(stressed, 2),
+        "max_drawdown_pct": round(drawdown, 4),
+        "ready": ready,
+        "blockers": blockers,
+    }
+
+
+def promotion_field(spec: Any, candidate_ticks: pd.DataFrame | None, primary_ticks: pd.DataFrame | None) -> dict[str, Any]:
+    """``{"promotion": ...}`` for a virtual portfolio's compare row; a portfolio without limits is never ready."""
+    return {"promotion": promotion_gate(candidate_ticks, primary_ticks, has_limits=spec.policy is not None)}
+
+
+__all__ = ["LEDGER_COLUMNS", "MIN_DAYS", "daily_excess", "promotion_field", "promotion_gate", "virtual_excess_pct"]
